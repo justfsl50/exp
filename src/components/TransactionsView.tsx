@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Download, Paperclip, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import {
   ROOMMATE_CATEGORIES,
   calculateSplits,
@@ -35,15 +35,20 @@ export function TransactionsView({
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [monthFilter, setMonthFilter] = useState('all');
 
+  const activeRoommates = useMemo(
+    () => state.roommates.filter((r) => !r.archived),
+    [state.roommates]
+  );
+
   const [newDate, setNewDate] = useState(todayIsoDate());
   const [newTitle, setNewTitle] = useState('');
   const [newQty, setNewQty] = useState('1');
   const [newAmount, setNewAmount] = useState('');
   const [newPaidById, setNewPaidById] = useState(
-    activeMemberId || state.roommates[0]?.id || ''
+    activeMemberId || activeRoommates[0]?.id || state.roommates[0]?.id || ''
   );
   const [newParticipants, setNewParticipants] = useState<string[]>(() =>
-    state.roommates.map((r) => r.id)
+    activeRoommates.map((r) => r.id)
   );
   const [savingNew, setSavingNew] = useState(false);
   const [error, setError] = useState('');
@@ -55,11 +60,11 @@ export function TransactionsView({
   useEffect(() => {
     setNewParticipants((prev) => {
       const valid = prev.filter((id) =>
-        state.roommates.some((r) => r.id === id)
+        activeRoommates.some((r) => r.id === id)
       );
-      return valid.length > 0 ? valid : state.roommates.map((r) => r.id);
+      return valid.length > 0 ? valid : activeRoommates.map((r) => r.id);
     });
-  }, [state.roommates]);
+  }, [activeRoommates]);
 
   const { currency } = state.settings;
   const roommateById = useMemo(
@@ -808,6 +813,17 @@ function SheetRow({
       </td>
 
       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+        {tx.receiptPath && (
+          <a
+            href={`/api/receipts/${encodeURIComponent(tx.receiptPath)}`}
+            target="_blank"
+            rel="noreferrer"
+            className="btn btn-ghost btn-sm"
+            title="View receipt"
+          >
+            <Paperclip size={13} />
+          </a>
+        )}
         <button
           className="btn btn-ghost btn-sm"
           title="Edit details"

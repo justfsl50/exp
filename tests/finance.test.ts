@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildUpiUri,
+  buildWhatsAppMonthlySummary,
   calculateSplits,
   computeBudgetStatuses,
   computeRoommateBalances,
+  isRecurringDue,
   isValidIsoDate,
   isValidMonthPrefix,
   simplifyDebts,
   transactionsToCsv,
 } from '../shared/finance.ts';
-import type { Budget, Roommate, Transaction } from '../shared/types.ts';
+import type {
+  Budget,
+  LedgerState,
+  RecurringBill,
+  Roommate,
+  Transaction,
+} from '../shared/types.ts';
 
 const roommates: Roommate[] = [
   { id: 'u1', name: 'You', isSelf: true, color: '#111', createdAt: '' },
@@ -200,4 +209,80 @@ test('computeBudgetStatuses excludes settlements and flags warning/over accurate
 test('transactionsToCsv includes Qty and Edited By headers', () => {
   const csv = transactionsToCsv([], roommates);
   assert.ok(csv.startsWith('Date,Type,Title,Qty,Category,Amount,Paid By,Split Details,Edited By,Notes'));
+});
+
+test('isRecurringDue, buildUpiUri, and buildWhatsAppMonthlySummary work accurately', () => {
+  const bill: RecurringBill = {
+    id: 'rec_1',
+    title: 'Rent',
+    amountCents: 200000,
+    category: 'Rent & Utilities',
+    paidById: 'u1',
+    splitMode: 'equal',
+    splits: [],
+    frequency: 'monthly',
+    dayOfMonth: 5,
+    isVariable: false,
+    lastPostedPeriod: null,
+    active: true,
+    notes: '',
+    createdById: 'u1',
+    createdAt: '',
+  };
+  assert.equal(isRecurringDue(bill, '2026-12-04'), false);
+  assert.equal(isRecurringDue(bill, '2026-12-05'), true);
+  assert.equal(
+    isRecurringDue({ ...bill, lastPostedPeriod: '2026-12' }, '2026-12-08'),
+    false
+  );
+
+  const upi = buildUpiUri({
+    upiId: 'faisal@okaxis',
+    payeeName: 'Faisal',
+    amountCents: 12550,
+    note: 'exp settle',
+    currencyCode: 'INR',
+  });
+  assert.ok(upi.startsWith('upi://pay?'));
+  assert.ok(upi.includes('pa=faisal%40okaxis'));
+  assert.ok(upi.includes('am=125.50'));
+  assert.ok(upi.includes('cu=INR'));
+
+  const state: LedgerState = {
+    roommates,
+    transactions: [
+      {
+        id: 'tx1',
+        type: 'expense',
+        title: 'Rent',
+        quantity: 1,
+        amountCents: 30000,
+        category: 'Rent & Utilities',
+        date: '2026-12-05',
+        notes: '',
+        paidById: 'u1',
+        settlementToId: null,
+        splitMode: 'equal',
+        splits: [
+          { roommateId: 'u1', amountCents: 10000 },
+          { roommateId: 'u2', amountCents: 10000 },
+          { roommateId: 'u3', amountCents: 10000 },
+        ],
+        createdAt: '',
+      },
+    ],
+    budgets: [],
+    recurringBills: [],
+    activityLog: [],
+    settings: {
+      currency: '₹',
+      theme: 'light',
+      householdName: 'exp',
+      shareToken: 'abc',
+    },
+  };
+  const summary = buildWhatsAppMonthlySummary(state, '2026-12');
+  assert.ok(summary.includes('*exp — 2026-12 Summary*'));
+  assert.ok(summary.includes('₹300.00'));
+  assert.ok(summary.includes('Alex → You: ₹100.00'));
 });

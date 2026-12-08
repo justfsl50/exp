@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { ClipboardPaste, Plus, Trash2, X } from 'lucide-react';
+import { ClipboardPaste, ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import {
   ROOMMATE_CATEGORIES,
   calculateSplits,
@@ -10,6 +10,7 @@ import {
   toCents,
   todayIsoDate,
 } from '../../shared/finance.ts';
+import { api } from '../api.ts';
 import type { SaveTransactionPayload } from '../api.ts';
 import type {
   Roommate,
@@ -47,6 +48,35 @@ interface TransactionModalProps {
   ) => Promise<void>;
   onSaveBatch: (items: SaveTransactionPayload[]) => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
+}
+
+function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read receipt image.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Unsupported image format.'));
+      img.onload = () => {
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 function makeEmptyRow(defaultCategory = 'Groceries'): BatchItemRow {
@@ -111,12 +141,20 @@ export function TransactionModal({
   const [splitMode, setSplitMode] = useState<SplitMode>(
     editingTx?.splitMode ?? 'equal'
   );
+  const activeRoommates = roommates.filter((r) => !r.archived);
+  const selectableRoommates = editingTx ? roommates : activeRoommates;
+
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
     if (editingTx && editingTx.splits.length > 0) {
       return editingTx.splits.map((s) => s.roommateId);
     }
-    return roommates.map((r) => r.id);
+    return activeRoommates.map((r) => r.id);
   });
+  const [receiptPath, setReceiptPath] = useState<string | null>(
+    editingTx?.receiptPath ?? null
+  );
+  const [uploadingReceipt, setUploadingReceipt] = useState(false);
+  const receiptInputRef = useRef<HTMLInputElement>(null);
   const [customValues, setCustomValues] = useState<Record<string, string>>(
     () => {
       const map: Record<string, string> = {};
@@ -368,6 +406,7 @@ export function TransactionModal({
           paidById,
           splitMode: effectiveMode,
           splitInputs,
+          receiptPath: filled.length === 1 ? receiptPath : null,
         });
       }
 
@@ -411,6 +450,7 @@ export function TransactionModal({
       date,
       notes: notes.trim(),
       paidById,
+      receiptPath,
     };
 
     if (type === 'settlement') {
@@ -443,6 +483,23 @@ export function TransactionModal({
       setError((err as Error).message);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleReceiptPick(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setUploadingReceipt(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      const saved = await api.uploadReceipt(dataUrl);
+      setReceiptPath(saved.receiptPath);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setUploadingReceipt(false);
+      e.target.value = '';
     }
   }
 
@@ -719,7 +776,7 @@ export function TransactionModal({
                 </div>
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {roommates.map((r) => {
+                  {selectableRoommates.map((r) => {
                     const checked = selectedIds.includes(r.id);
                     return (
                       <label
@@ -813,6 +870,59 @@ export function TransactionModal({
                   </div>
                 )}
               </div>
+
+              {rows.length === 1 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    ref={receiptInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={handleReceiptPick}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={uploadingReceipt}
+                    onClick={() => receiptInputRef.current?.click()}
+                  >
+                    <ImagePlus size={14} />{' '}
+                    {uploadingReceipt
+                      ? 'Uploading...'
+                      : receiptPath
+                        ? 'Replace Receipt'
+                        : 'Attach Receipt'}
+                  </button>
+                  {receiptPath && (
+                    <>
+                      <a
+                        href={`/api/receipts/${encodeURIComponent(receiptPath)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <img
+                          src={`/api/receipts/${encodeURIComponent(receiptPath)}`}
+                          alt="Receipt"
+                          style={{
+                            height: 32,
+                            width: 32,
+                            objectFit: 'cover',
+                            borderRadius: 6,
+                            border: '1px solid var(--border-hairline)',
+                          }}
+                        />
+                      </a>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm btn-danger"
+                        onClick={() => setReceiptPath(null)}
+                      >
+                        Remove
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
 
               <div
                 className="modal-footer"
@@ -1061,6 +1171,60 @@ export function TransactionModal({
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                 />
+              </div>
+
+              <div className="field">
+                <label>Receipt Photo (optional)</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    ref={receiptInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={handleReceiptPick}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={uploadingReceipt}
+                    onClick={() => receiptInputRef.current?.click()}
+                  >
+                    <ImagePlus size={14} />{' '}
+                    {uploadingReceipt
+                      ? 'Uploading...'
+                      : receiptPath
+                        ? 'Replace Receipt'
+                        : 'Attach Receipt'}
+                  </button>
+                  {receiptPath && (
+                    <>
+                      <a
+                        href={`/api/receipts/${encodeURIComponent(receiptPath)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <img
+                          src={`/api/receipts/${encodeURIComponent(receiptPath)}`}
+                          alt="Receipt"
+                          style={{
+                            height: 36,
+                            width: 36,
+                            objectFit: 'cover',
+                            borderRadius: 6,
+                            border: '1px solid var(--border-hairline)',
+                          }}
+                        />
+                      </a>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm btn-danger"
+                        onClick={() => setReceiptPath(null)}
+                      >
+                        Remove
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               <div

@@ -3,10 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
+  ActivityEntry,
   AppSettings,
+  AuthUser,
   Budget,
+  InviteInfo,
   LedgerState,
+  RecurringBill,
+  RecurringFrequency,
   Roommate,
+  SplitItem,
+  SplitMode,
   Transaction,
 } from '../shared/types.ts';
 import { calculateSplits } from '../shared/finance.ts';
@@ -83,6 +90,16 @@ export function openDatabase(dbPath?: string): DatabaseSync {
 }
 
 function ensureMigrations(db: DatabaseSync): void {
+  const rmCols = db.prepare('PRAGMA table_info(roommates)').all() as Array<{
+    name: string;
+  }>;
+  if (!rmCols.some((c) => c.name === 'upi_id')) {
+    db.exec("ALTER TABLE roommates ADD COLUMN upi_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!rmCols.some((c) => c.name === 'archived')) {
+    db.exec('ALTER TABLE roommates ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+  }
+
   const cols = db.prepare('PRAGMA table_info(transactions)').all() as Array<{
     name: string;
   }>;
@@ -100,8 +117,74 @@ function ensureMigrations(db: DatabaseSync): void {
       'ALTER TABLE transactions ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1'
     );
   }
-  db.exec("DELETE FROM transactions WHERE scope = 'personal'");
-  db.exec('DROP TABLE IF EXISTS recurring');
+  if (!cols.some((c) => c.name === 'receipt_path')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN receipt_path TEXT');
+  }
+
+  db.exec(`
+    DELETE FROM transactions WHERE scope = 'personal';
+    DROP TABLE IF EXISTS recurring;
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member',
+      roommate_id TEXT UNIQUE,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS invites (
+      id TEXT PRIMARY KEY,
+      token TEXT NOT NULL UNIQUE,
+      roommate_id TEXT,
+      role TEXT NOT NULL DEFAULT 'member',
+      created_by_user_id TEXT,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      used_by_user_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS recurring_bills (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      category TEXT NOT NULL,
+      paid_by_id TEXT NOT NULL,
+      split_mode TEXT NOT NULL,
+      splits_json TEXT NOT NULL DEFAULT '[]',
+      frequency TEXT NOT NULL DEFAULT 'monthly',
+      day_of_month INTEGER NOT NULL DEFAULT 1,
+      is_variable INTEGER NOT NULL DEFAULT 0,
+      last_posted_period TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT NOT NULL DEFAULT '',
+      created_by_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS activity_log (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT,
+      actor_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      details_json TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
 }
 
 function getSetting(db: DatabaseSync, key: string): string | null {
@@ -176,16 +259,38 @@ export function clearAllData(db: DatabaseSync): void {
     db.exec(`
       DELETE FROM transactions;
       DELETE FROM budgets;
-      DELETE FROM roommates;
+      DELETE FROM recurring_bills;
+      DELETE FROM activity_log;
     `);
-    const now = new Date().toISOString();
-    db.prepare(
-      'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run('rm_you', 'You', 1, AVATAR_COLORS[0], now);
+    const linkedUsers = db
+      .prepare('SELECT roommate_id, display_name FROM users WHERE roommate_id IS NOT NULL')
+      .all() as Array<{ roommate_id: string; display_name: string }>;
+
+    if (linkedUsers.length > 0) {
+      const keepIds = new Set(linkedUsers.map((u) => u.roommate_id));
+      const allRm = db
+        .prepare('SELECT id FROM roommates')
+        .all() as Array<{ id: string }>;
+      for (const r of allRm) {
+        if (!keepIds.has(r.id)) {
+          db.prepare('DELETE FROM roommates WHERE id = ?').run(r.id);
+        } else {
+          db.prepare('UPDATE roommates SET archived = 0 WHERE id = ?').run(r.id);
+        }
+      }
+    } else {
+      db.exec('DELETE FROM roommates');
+      const now = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run('rm_you', 'You', 1, AVATAR_COLORS[0], now);
+    }
 
     setSetting(db, 'currency', '$');
     setSetting(db, 'theme', 'light');
-    setSetting(db, 'householdName', 'exp');
+    if (!getSetting(db, 'householdName')) {
+      setSetting(db, 'householdName', 'exp');
+    }
     if (!getSetting(db, 'shareToken')) {
       setSetting(db, 'shareToken', crypto.randomBytes(6).toString('hex'));
     }
@@ -195,15 +300,27 @@ export function clearAllData(db: DatabaseSync): void {
 
 export function seedDemoData(db: DatabaseSync): void {
   withTransaction(db, () => {
+    const adminUser = db
+      .prepare('SELECT display_name, roommate_id FROM users WHERE roommate_id = ?')
+      .get('rm_you') as { display_name: string; roommate_id: string } | undefined;
+
     db.exec(`
       DELETE FROM transactions;
       DELETE FROM budgets;
       DELETE FROM roommates;
+      DELETE FROM recurring_bills;
+      DELETE FROM activity_log;
     `);
 
   const now = new Date().toISOString();
   const roommates: Roommate[] = [
-    { id: 'rm_you', name: 'You', isSelf: true, color: '#111827', createdAt: now },
+    {
+      id: 'rm_you',
+      name: adminUser?.display_name || 'You',
+      isSelf: true,
+      color: '#111827',
+      createdAt: now,
+    },
     { id: 'rm_alex', name: 'Alex', isSelf: false, color: '#2563eb', createdAt: now },
     { id: 'rm_sam', name: 'Sam', isSelf: false, color: '#059669', createdAt: now },
   ];
@@ -402,12 +519,20 @@ export function seedDemoData(db: DatabaseSync): void {
 
 export function getLedgerState(db: DatabaseSync): LedgerState {
   const roommateRows = db
-    .prepare('SELECT * FROM roommates ORDER BY is_self DESC, created_at ASC')
+    .prepare(
+      `SELECT r.*, u.username AS linked_username
+       FROM roommates r
+       LEFT JOIN users u ON u.roommate_id = r.id
+       ORDER BY r.archived ASC, r.is_self DESC, r.created_at ASC`
+    )
     .all() as Array<{
     id: string;
     name: string;
     is_self: number;
     color: string;
+    upi_id: string;
+    archived: number;
+    linked_username: string | null;
     created_at: string;
   }>;
 
@@ -416,6 +541,9 @@ export function getLedgerState(db: DatabaseSync): LedgerState {
     name: r.name,
     isSelf: Boolean(r.is_self),
     color: r.color,
+    upiId: r.upi_id ?? '',
+    archived: Boolean(r.archived),
+    linkedUsername: r.linked_username ?? null,
     createdAt: r.created_at,
   }));
 
@@ -434,6 +562,7 @@ export function getLedgerState(db: DatabaseSync): LedgerState {
     settlement_to_id: string | null;
     split_mode: 'equal' | 'exact' | 'percent' | 'shares' | null;
     splits_json: string;
+    receipt_path: string | null;
     created_by_id: string | null;
     edited_by_id: string | null;
     edited_at: string | null;
@@ -453,6 +582,7 @@ export function getLedgerState(db: DatabaseSync): LedgerState {
     settlementToId: t.settlement_to_id,
     splitMode: t.split_mode,
     splits: JSON.parse(t.splits_json || '[]'),
+    receiptPath: t.receipt_path ?? null,
     createdById: t.created_by_id,
     editedById: t.edited_by_id,
     editedAt: t.edited_at,
@@ -475,6 +605,70 @@ export function getLedgerState(db: DatabaseSync): LedgerState {
     limitCents: b.limit_cents,
   }));
 
+  const recurringRows = db
+    .prepare('SELECT * FROM recurring_bills ORDER BY active DESC, day_of_month ASC, created_at ASC')
+    .all() as Array<{
+    id: string;
+    title: string;
+    amount_cents: number;
+    category: string;
+    paid_by_id: string;
+    split_mode: SplitMode;
+    splits_json: string;
+    frequency: RecurringFrequency;
+    day_of_month: number;
+    is_variable: number;
+    last_posted_period: string | null;
+    active: number;
+    notes: string;
+    created_by_id: string | null;
+    created_at: string;
+  }>;
+
+  const recurringBills: RecurringBill[] = recurringRows.map((b) => ({
+    id: b.id,
+    title: b.title,
+    amountCents: b.amount_cents,
+    category: b.category,
+    paidById: b.paid_by_id,
+    splitMode: b.split_mode,
+    splits: JSON.parse(b.splits_json || '[]') as SplitItem[],
+    frequency: b.frequency === 'weekly' ? 'weekly' : 'monthly',
+    dayOfMonth: b.day_of_month,
+    isVariable: Boolean(b.is_variable),
+    lastPostedPeriod: b.last_posted_period,
+    active: Boolean(b.active),
+    notes: b.notes ?? '',
+    createdById: b.created_by_id,
+    createdAt: b.created_at,
+  }));
+
+  const activityRows = db
+    .prepare('SELECT * FROM activity_log ORDER BY created_at DESC LIMIT 100')
+    .all() as Array<{
+    id: string;
+    actor_user_id: string | null;
+    actor_name: string;
+    action: string;
+    entity_type: string;
+    entity_id: string;
+    summary: string;
+    details_json: string | null;
+    created_at: string;
+  }>;
+
+  const activityLog: ActivityEntry[] = activityRows.map((a) => ({
+    id: a.id,
+    actorUserId: a.actor_user_id,
+    actorName: a.actor_name,
+    action: a.action,
+    entityType: a.entity_type,
+    entityId: a.entity_id,
+    summary: a.summary,
+    details: a.details_json ? (JSON.parse(a.details_json) as Record<string, unknown>) : null,
+    createdAt: a.created_at,
+  }));
+
   const settings: AppSettings = {
     currency: getSetting(db, 'currency') ?? '$',
     theme: (getSetting(db, 'theme') as 'light' | 'dark') ?? 'light',
@@ -486,22 +680,19 @@ export function getLedgerState(db: DatabaseSync): LedgerState {
     roommates,
     transactions,
     budgets,
+    recurringBills,
+    activityLog,
     settings,
   };
 }
 
-export function hasAppPassword(db: DatabaseSync): boolean {
-  return Boolean(getSetting(db, 'passwordHash'));
-}
-
-export function setAppPassword(db: DatabaseSync, password: string): void {
+export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  setSetting(db, 'passwordHash', `${salt}:${hash}`);
+  return `${salt}:${hash}`;
 }
 
-export function verifyAppPassword(db: DatabaseSync, password: string): boolean {
-  const stored = getSetting(db, 'passwordHash');
+export function verifyPasswordHash(password: string, stored: string | null | undefined): boolean {
   if (!stored) return false;
   const [salt, hashHex] = stored.split(':');
   if (!salt || !hashHex) return false;
@@ -509,6 +700,452 @@ export function verifyAppPassword(db: DatabaseSync, password: string): boolean {
   const expected = Buffer.from(hashHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+export function hasAppPassword(db: DatabaseSync): boolean {
+  return Boolean(getSetting(db, 'passwordHash'));
+}
+
+export function setAppPassword(db: DatabaseSync, password: string): void {
+  setSetting(db, 'passwordHash', hashPassword(password));
+}
+
+export function verifyAppPassword(db: DatabaseSync, password: string): boolean {
+  return verifyPasswordHash(password, getSetting(db, 'passwordHash'));
+}
+
+export function hasUsers(db: DatabaseSync): boolean {
+  const row = db.prepare('SELECT COUNT(*) AS count FROM users').get() as {
+    count: number;
+  };
+  return row.count > 0;
+}
+
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function isValidUsername(username: string): boolean {
+  return /^[a-z0-9][a-z0-9._-]{1,31}$/.test(username);
+}
+
+function mapUserRow(row: {
+  id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  roommate_id: string | null;
+}): AuthUser {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    role: row.role === 'admin' ? 'admin' : 'member',
+    roommateId: row.roommate_id ?? null,
+  };
+}
+
+export function getUserByUsername(
+  db: DatabaseSync,
+  username: string
+): (AuthUser & { passwordHash: string }) | null {
+  const norm = normalizeUsername(username);
+  const row = db
+    .prepare(
+      'SELECT id, username, display_name, password_hash, role, roommate_id FROM users WHERE username = ?'
+    )
+    .get(norm) as
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        password_hash: string;
+        role: string;
+        roommate_id: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  return { ...mapUserRow(row), passwordHash: row.password_hash };
+}
+
+export function getUserById(db: DatabaseSync, userId: string): AuthUser | null {
+  const row = db
+    .prepare(
+      'SELECT id, username, display_name, role, roommate_id FROM users WHERE id = ?'
+    )
+    .get(userId) as
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        role: string;
+        roommate_id: string | null;
+      }
+    | undefined;
+  return row ? mapUserRow(row) : null;
+}
+
+export function updateUserPassword(
+  db: DatabaseSync,
+  userId: string,
+  newPassword: string
+): void {
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+    hashPassword(newPassword),
+    userId
+  );
+  deleteUserSessionsForUser(db, userId);
+}
+
+export function createUserSession(db: DatabaseSync, userId: string): string {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_MAX_AGE_MS).toISOString();
+  db.prepare(
+    'INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(createId('sess'), userId, tokenHash, expiresAt, now.toISOString());
+  return rawToken;
+}
+
+export function verifyUserSession(
+  db: DatabaseSync,
+  rawToken: string | undefined | null
+): AuthUser | null {
+  if (!rawToken) return null;
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const row = db
+    .prepare(
+      `SELECT u.id, u.username, u.display_name, u.role, u.roommate_id, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        role: string;
+        roommate_id: string | null;
+        expires_at: string;
+      }
+    | undefined;
+  if (!row) return null;
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  return mapUserRow(row);
+}
+
+export function deleteUserSession(
+  db: DatabaseSync,
+  rawToken: string | undefined | null
+): void {
+  if (!rawToken) return;
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function deleteUserSessionsForUser(
+  db: DatabaseSync,
+  userId: string
+): void {
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+}
+
+export function createAdminAndLinkSelf(
+  db: DatabaseSync,
+  opts: { username: string; displayName: string; password: string }
+): AuthUser {
+  const normUser = normalizeUsername(opts.username);
+  if (!isValidUsername(normUser)) {
+    throw new Error(
+      'Username must be 2–32 chars (letters, numbers, ., _, -).'
+    );
+  }
+  const cleanName = opts.displayName.trim().slice(0, 60);
+  if (!cleanName) {
+    throw new Error('Display name is required.');
+  }
+
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT id FROM users WHERE username = ?')
+      .get(normUser);
+    if (existing) {
+      throw new Error('Username is already taken.');
+    }
+
+    let selfRm = db
+      .prepare('SELECT id FROM roommates WHERE is_self = 1 LIMIT 1')
+      .get() as { id: string } | undefined;
+    const now = new Date().toISOString();
+    if (!selfRm) {
+      const rmId = 'rm_you';
+      db.prepare(
+        'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, 1, ?, ?)'
+      ).run(rmId, cleanName, AVATAR_COLORS[0], now);
+      selfRm = { id: rmId };
+    } else {
+      db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(
+        cleanName,
+        selfRm.id
+      );
+    }
+
+    const userId = createId('usr');
+    db.prepare(
+      'INSERT INTO users (id, username, display_name, password_hash, role, roommate_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      userId,
+      normUser,
+      cleanName,
+      hashPassword(opts.password),
+      'admin',
+      selfRm.id,
+      now
+    );
+
+    setSetting(db, 'passwordHash', hashPassword(opts.password));
+
+    return {
+      id: userId,
+      username: normUser,
+      displayName: cleanName,
+      role: 'admin',
+      roommateId: selfRm.id,
+    };
+  });
+}
+
+export function listInvites(db: DatabaseSync): InviteInfo[] {
+  const rows = db
+    .prepare(
+      `SELECT i.*, r.name AS roommate_name
+       FROM invites i
+       LEFT JOIN roommates r ON r.id = i.roommate_id
+       ORDER BY i.created_at DESC`
+    )
+    .all() as Array<{
+    id: string;
+    token: string;
+    roommate_id: string | null;
+    roommate_name: string | null;
+    role: string;
+    expires_at: string;
+    used_at: string | null;
+    created_at: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    token: r.token,
+    roommateId: r.roommate_id,
+    roommateName: r.roommate_name,
+    role: r.role === 'admin' ? 'admin' : 'member',
+    expiresAt: r.expires_at,
+    usedAt: r.used_at,
+    createdAt: r.created_at,
+  }));
+}
+
+export function createInvite(
+  db: DatabaseSync,
+  opts: { roommateId: string | null; createdByUserId: string; ttlDays?: number }
+): InviteInfo {
+  const token = crypto.randomBytes(12).toString('hex');
+  const id = createId('inv');
+  const now = new Date();
+  const expiresAt = new Date(
+    now.getTime() + (opts.ttlDays ?? 7) * 24 * 60 * 60 * 1000
+  ).toISOString();
+  let roommateName: string | null = null;
+  if (opts.roommateId) {
+    const rm = db
+      .prepare('SELECT id, name FROM roommates WHERE id = ?')
+      .get(opts.roommateId) as { id: string; name: string } | undefined;
+    if (!rm) throw new Error('Roommate not found.');
+    const alreadyLinked = db
+      .prepare('SELECT id FROM users WHERE roommate_id = ?')
+      .get(opts.roommateId);
+    if (alreadyLinked) {
+      throw new Error('This roommate already has an account.');
+    }
+    roommateName = rm.name;
+  }
+  db.prepare(
+    'INSERT INTO invites (id, token, roommate_id, role, created_by_user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    id,
+    token,
+    opts.roommateId,
+    'member',
+    opts.createdByUserId,
+    expiresAt,
+    now.toISOString()
+  );
+  return {
+    id,
+    token,
+    roommateId: opts.roommateId,
+    roommateName,
+    role: 'member',
+    expiresAt,
+    usedAt: null,
+    createdAt: now.toISOString(),
+  };
+}
+
+export function getValidInviteByToken(
+  db: DatabaseSync,
+  token: string
+): InviteInfo | null {
+  const row = db
+    .prepare(
+      `SELECT i.*, r.name AS roommate_name
+       FROM invites i
+       LEFT JOIN roommates r ON r.id = i.roommate_id
+       WHERE i.token = ?`
+    )
+    .get(token.trim()) as
+    | {
+        id: string;
+        token: string;
+        roommate_id: string | null;
+        roommate_name: string | null;
+        role: string;
+        expires_at: string;
+        used_at: string | null;
+        created_at: string;
+      }
+    | undefined;
+  if (!row || row.used_at || Date.parse(row.expires_at) <= Date.now()) {
+    return null;
+  }
+  return {
+    id: row.id,
+    token: row.token,
+    roommateId: row.roommate_id,
+    roommateName: row.roommate_name,
+    role: row.role === 'admin' ? 'admin' : 'member',
+    expiresAt: row.expires_at,
+    usedAt: row.used_at,
+    createdAt: row.created_at,
+  };
+}
+
+export function acceptInviteAndCreateUser(
+  db: DatabaseSync,
+  opts: {
+    token: string;
+    username: string;
+    displayName: string;
+    password: string;
+  }
+): AuthUser {
+  const normUser = normalizeUsername(opts.username);
+  if (!isValidUsername(normUser)) {
+    throw new Error(
+      'Username must be 2–32 chars (letters, numbers, ., _, -).'
+    );
+  }
+  const cleanName = opts.displayName.trim().slice(0, 60);
+  if (!cleanName) {
+    throw new Error('Display name is required.');
+  }
+
+  return withTransaction(db, () => {
+    const invite = getValidInviteByToken(db, opts.token);
+    if (!invite) {
+      throw new Error('Invite link is invalid or expired.');
+    }
+    const existing = db
+      .prepare('SELECT id FROM users WHERE username = ?')
+      .get(normUser);
+    if (existing) {
+      throw new Error('Username is already taken.');
+    }
+
+    const now = new Date().toISOString();
+    let roommateId = invite.roommateId;
+    if (roommateId) {
+      const alreadyLinked = db
+        .prepare('SELECT id FROM users WHERE roommate_id = ?')
+        .get(roommateId);
+      if (alreadyLinked) {
+        throw new Error('This roommate already has an account.');
+      }
+      db.prepare('UPDATE roommates SET name = ?, archived = 0 WHERE id = ?').run(
+        cleanName,
+        roommateId
+      );
+    } else {
+      const rmCount = (
+        db.prepare('SELECT COUNT(*) AS count FROM roommates').get() as {
+          count: number;
+        }
+      ).count;
+      roommateId = createId('rm');
+      db.prepare(
+        'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, 0, ?, ?)'
+      ).run(roommateId, cleanName, pickAvatarColor(rmCount), now);
+    }
+
+    const userId = createId('usr');
+    db.prepare(
+      'INSERT INTO users (id, username, display_name, password_hash, role, roommate_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      userId,
+      normUser,
+      cleanName,
+      hashPassword(opts.password),
+      invite.role,
+      roommateId,
+      now
+    );
+
+    db.prepare(
+      'UPDATE invites SET used_at = ?, used_by_user_id = ? WHERE id = ?'
+    ).run(now, userId, invite.id);
+
+    return {
+      id: userId,
+      username: normUser,
+      displayName: cleanName,
+      role: invite.role,
+      roommateId,
+    };
+  });
+}
+
+export function logActivity(
+  db: DatabaseSync,
+  entry: {
+    actorUserId: string | null;
+    actorName: string;
+    action: string;
+    entityType: string;
+    entityId: string;
+    summary: string;
+    details?: Record<string, unknown> | null;
+  }
+): void {
+  db.prepare(
+    `INSERT INTO activity_log (
+      id, actor_user_id, actor_name, action, entity_type, entity_id, summary, details_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    createId('act'),
+    entry.actorUserId,
+    entry.actorName,
+    entry.action,
+    entry.entityType,
+    entry.entityId,
+    entry.summary,
+    entry.details ? JSON.stringify(entry.details) : null,
+    new Date().toISOString()
+  );
 }
 
 export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -566,6 +1203,13 @@ export function verifySessionToken(
   } catch {
     return false;
   }
+}
+
+export function getSelfRoommateIdFromDb(db: DatabaseSync): string | null {
+  const row = db
+    .prepare('SELECT id, name FROM roommates WHERE is_self = 1 LIMIT 1')
+    .get() as { id: string; name: string } | undefined;
+  return row ? row.id : null;
 }
 
 export function pickAvatarColor(index: number): string {

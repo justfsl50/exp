@@ -1,14 +1,31 @@
-import { useRef, useState } from 'react';
-import { Download, KeyRound, RotateCcw, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Database,
+  Download,
+  KeyRound,
+  RotateCcw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { CURRENCY_OPTIONS } from '../../shared/finance.ts';
 import { api } from '../api.ts';
-import type { AppSettings, LedgerState } from '../../shared/types.ts';
+import type {
+  AppSettings,
+  AuthUser,
+  BackupFileInfo,
+  LedgerState,
+} from '../../shared/types.ts';
 
 interface SettingsModalProps {
   state: LedgerState;
+  user: AuthUser | null;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
-  onUpdateSelfName: (id: string, name: string) => Promise<void>;
+  onUpdateProfile: (patch: {
+    displayName?: string;
+    upiId?: string;
+  }) => Promise<void>;
   onReset: (mode: 'demo' | 'empty') => Promise<void>;
   onImport: (data: LedgerState) => Promise<void>;
   onToast: (msg: string) => void;
@@ -16,19 +33,34 @@ interface SettingsModalProps {
 
 export function SettingsModal({
   state,
+  user,
   onClose,
   onUpdateSettings,
-  onUpdateSelfName,
+  onUpdateProfile,
   onReset,
   onImport,
   onToast,
 }: SettingsModalProps) {
-  const selfProfile = state.roommates.find((r) => r.isSelf);
-  const [selfName, setSelfName] = useState(selfProfile?.name ?? 'You');
+  const isAdmin = user?.role === 'admin';
+  const myRoommate =
+    state.roommates.find((r) => r.id === user?.roommateId) ??
+    state.roommates.find((r) => r.isSelf);
+  const [displayName, setDisplayName] = useState(
+    user?.displayName ?? myRoommate?.name ?? 'You'
+  );
+  const [upiId, setUpiId] = useState(myRoommate?.upiId ?? '');
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
+  const [backups, setBackups] = useState<BackupFileInfo[]>([]);
+  const [backingUp, setBackingUp] = useState(false);
   const [error, setError] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isAdmin) {
+      api.listBackups().then(setBackups).catch(() => {});
+    }
+  }, [isAdmin]);
 
   function handleDownloadJson() {
     const blob = new Blob([JSON.stringify(state, null, 2)], {
@@ -69,6 +101,20 @@ export function SettingsModal({
     }
   }
 
+  async function handleCreateBackup() {
+    setError('');
+    setBackingUp(true);
+    try {
+      const info = await api.createBackup();
+      setBackups((prev) => [info, ...prev.filter((b) => b.filename !== info.filename)]);
+      onToast('Server backup created');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBackingUp(false);
+    }
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -82,24 +128,37 @@ export function SettingsModal({
         {error && <div className="error-box">{error}</div>}
 
         <div className="field">
-          <label>Your Name</label>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <label>
+            Your Profile {user ? `(@${user.username} • ${user.role})` : ''}
+          </label>
+          <div className="form-grid">
             <input
               className="input"
-              value={selfName}
-              onChange={(e) => setSelfName(e.target.value)}
+              placeholder="Display Name"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
             />
-            <button
-              className="btn"
-              onClick={async () => {
-                if (selfProfile && selfName.trim()) {
-                  await onUpdateSelfName(selfProfile.id, selfName.trim());
-                }
-              }}
-            >
-              Save
-            </button>
+            <input
+              className="input"
+              placeholder="UPI ID (e.g. name@okaxis)"
+              value={upiId}
+              onChange={(e) => setUpiId(e.target.value)}
+            />
           </div>
+          <button
+            className="btn btn-sm"
+            style={{ alignSelf: 'flex-start', marginTop: 4 }}
+            onClick={async () => {
+              if (displayName.trim()) {
+                await onUpdateProfile({
+                  displayName: displayName.trim(),
+                  upiId: upiId.trim(),
+                });
+              }
+            }}
+          >
+            Save Profile
+          </button>
         </div>
 
         <div className="form-grid">
@@ -107,6 +166,7 @@ export function SettingsModal({
             <label>Currency</label>
             <select
               className="select"
+              disabled={!isAdmin}
               value={state.settings.currency}
               onChange={(e) => onUpdateSettings({ currency: e.target.value })}
             >
@@ -138,7 +198,7 @@ export function SettingsModal({
         <form
           onSubmit={handleChangePassword}
           style={{
-            borderTop: '1px solid var(--border)',
+            borderTop: '1px solid var(--border-hairline)',
             paddingTop: 12,
             display: 'flex',
             flexDirection: 'column',
@@ -146,7 +206,7 @@ export function SettingsModal({
           }}
         >
           <label style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Change Password
+            Change Your Password
           </label>
           <div className="form-grid">
             <input
@@ -173,9 +233,70 @@ export function SettingsModal({
           </button>
         </form>
 
+        {isAdmin && (
+          <div
+            style={{
+              borderTop: '1px solid var(--border-hairline)',
+              paddingTop: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <label style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                Automated SQLite Backups (14-day rotation)
+              </label>
+              <button
+                className="btn btn-sm"
+                disabled={backingUp}
+                onClick={handleCreateBackup}
+              >
+                <Database size={13} />{' '}
+                {backingUp ? 'Backing up...' : 'Backup Now'}
+              </button>
+            </div>
+            {backups.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {backups.slice(0, 4).map((b) => (
+                  <div
+                    key={b.filename}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      fontSize: 12,
+                      background: 'var(--surface-subtle)',
+                      padding: '5px 8px',
+                      borderRadius: 6,
+                    }}
+                  >
+                    <span>
+                      {b.filename} ({Math.round(b.sizeBytes / 1024)} KB)
+                    </span>
+                    <a
+                      className="btn btn-ghost btn-sm"
+                      href={`/api/backups/${encodeURIComponent(b.filename)}`}
+                      download
+                    >
+                      <Download size={12} />
+                    </a>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div
           style={{
-            borderTop: '1px solid var(--border)',
+            borderTop: '1px solid var(--border-hairline)',
             paddingTop: 12,
             display: 'flex',
             gap: 8,
@@ -186,39 +307,43 @@ export function SettingsModal({
             <Download size={14} /> CSV
           </a>
           <button className="btn btn-sm" onClick={handleDownloadJson}>
-            <Download size={14} /> Backup
+            <Download size={14} /> JSON Backup
           </button>
-          <button
-            className="btn btn-sm"
-            onClick={() => fileRef.current?.click()}
-          >
-            <Upload size={14} /> Restore
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="application/json"
-            style={{ display: 'none' }}
-            onChange={handleFileImport}
-          />
-          <button
-            className="btn btn-sm"
-            onClick={async () => {
-              await onReset('demo');
-              onClose();
-            }}
-          >
-            <RotateCcw size={14} /> Demo
-          </button>
-          <button
-            className="btn btn-sm btn-danger"
-            onClick={async () => {
-              await onReset('empty');
-              onClose();
-            }}
-          >
-            <Trash2 size={14} /> Clear
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                className="btn btn-sm"
+                onClick={() => fileRef.current?.click()}
+              >
+                <Upload size={14} /> Restore
+              </button>
+              <input
+                ref={fileRef}
+                type="file"
+                accept="application/json"
+                style={{ display: 'none' }}
+                onChange={handleFileImport}
+              />
+              <button
+                className="btn btn-sm"
+                onClick={async () => {
+                  await onReset('demo');
+                  onClose();
+                }}
+              >
+                <RotateCcw size={14} /> Demo
+              </button>
+              <button
+                className="btn btn-sm btn-danger"
+                onClick={async () => {
+                  await onReset('empty');
+                  onClose();
+                }}
+              >
+                <Trash2 size={14} /> Clear
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  CalendarClock,
+  History,
   LayoutGrid,
   List,
   Lock,
@@ -13,62 +15,79 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api } from './api.ts';
-import type { AuthStatus, SaveTransactionPayload } from './api.ts';
+import type {
+  AuthStatus,
+  InvitePreview,
+  SaveTransactionPayload,
+} from './api.ts';
 import { OverviewView } from './components/OverviewView.tsx';
 import { TransactionsView } from './components/TransactionsView.tsx';
+import { RecurringView } from './components/RecurringView.tsx';
 import { RoommatesView } from './components/RoommatesView.tsx';
 import { BudgetsView } from './components/BudgetsView.tsx';
 import { AnalyticsView } from './components/AnalyticsView.tsx';
+import { ActivityView } from './components/ActivityView.tsx';
 import { TransactionModal } from './components/TransactionModal.tsx';
 import type { TransactionDraft } from './components/TransactionModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { ShareModal } from './components/ShareModal.tsx';
+import { UpiQrModal } from './components/UpiQrModal.tsx';
 import { getSelfRoommateId } from '../shared/finance.ts';
-import type { LedgerState, Transaction } from '../shared/types.ts';
+import type { LedgerState, Roommate, Transaction } from '../shared/types.ts';
 
 type TabKey =
   | 'overview'
   | 'transactions'
+  | 'recurring'
   | 'roommates'
   | 'budgets'
-  | 'analytics';
+  | 'analytics'
+  | 'activity';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutGrid }> =
   [
     { key: 'overview', label: 'Overview', icon: LayoutGrid },
     { key: 'transactions', label: 'Transactions', icon: List },
+    { key: 'recurring', label: 'Recurring', icon: CalendarClock },
     { key: 'roommates', label: 'Roommates', icon: Users },
     { key: 'budgets', label: 'Budgets', icon: Wallet },
     { key: 'analytics', label: 'Analytics', icon: BarChart3 },
+    { key: 'activity', label: 'Activity', icon: History },
   ];
 
-function readUrlMember() {
+function readInviteToken(): string | null {
   const params = new URLSearchParams(window.location.search);
-  const member = params.get('member');
-  return member ? member.trim() : null;
+  const token = params.get('invite');
+  return token ? token.trim() : null;
 }
 
 export function App() {
-  const [urlMemberId] = useState(readUrlMember);
+  const [inviteToken, setInviteToken] = useState<string | null>(readInviteToken);
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [inviteError, setInviteError] = useState('');
 
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [usernameInput, setUsernameInput] = useState('');
+  const [displayNameInput, setDisplayNameInput] = useState('');
   const [pwInput, setPwInput] = useState('');
+  const [newPwInput, setNewPwInput] = useState('');
   const [authError, setAuthError] = useState('');
 
   const [state, setState] = useState<LedgerState | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [tab, setTab] = useState<TabKey>('overview');
-  const [activeMemberId, setActiveMemberId] = useState<string>(() => {
-    if (urlMemberId) return urlMemberId;
-    return localStorage.getItem('exp_active_member') ?? '';
-  });
 
   const [txModalOpen, setTxModalOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [txDraft, setTxDraft] = useState<TransactionDraft | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [upiTarget, setUpiTarget] = useState<{
+    from: Roommate;
+    to: Roommate;
+    amountCents: number;
+  } | null>(null);
   const [toast, setToast] = useState('');
 
   const refreshState = useCallback(async () => {
@@ -83,19 +102,12 @@ export function App() {
     try {
       const status = await api.authStatus();
       setAuth(status);
+      if (status.hasLegacyPassword && status.selfName) {
+        setDisplayNameInput((prev) => prev || status.selfName || '');
+      }
       if (status.authenticated) {
         const data = await api.getState();
         setState(data);
-        setActiveMemberId((curr) => {
-          const validCurr = data.roommates.some((r) => r.id === curr);
-          const nextId = validCurr
-            ? curr
-            : getSelfRoommateId(data.roommates) || '';
-          if (urlMemberId && validCurr) {
-            localStorage.setItem('exp_active_member', nextId);
-          }
-          return nextId;
-        });
       }
     } catch (err) {
       setLoadError((err as Error).message);
@@ -107,6 +119,19 @@ export function App() {
   useEffect(() => {
     loadApp();
   }, [loadApp]);
+
+  useEffect(() => {
+    if (!inviteToken) return;
+    api
+      .getInvitePreview(inviteToken)
+      .then((preview) => {
+        setInvitePreview(preview);
+        if (preview.roommateName) {
+          setDisplayNameInput((prev) => prev || preview.roommateName || '');
+        }
+      })
+      .catch((err) => setInviteError((err as Error).message));
+  }, [inviteToken]);
 
   useEffect(() => {
     if (!auth?.authenticated) return;
@@ -129,6 +154,12 @@ export function App() {
     document.documentElement.setAttribute('data-theme', state.settings.theme);
   }, [state]);
 
+  const activeMemberId =
+    auth?.user?.roommateId ||
+    getSelfRoommateId(state?.roommates ?? []) ||
+    '';
+  const isAdmin = auth?.user?.role === 'admin';
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -142,7 +173,8 @@ export function App() {
         !auth?.authenticated ||
         txModalOpen ||
         settingsOpen ||
-        shareOpen
+        shareOpen ||
+        upiTarget
       ) {
         return;
       }
@@ -160,21 +192,38 @@ export function App() {
     setTimeout(() => setToast((curr) => (curr === msg ? '' : curr)), 2200);
   }
 
-  function selectMember(id: string) {
-    setActiveMemberId(id);
-    localStorage.setItem('exp_active_member', id);
-  }
-
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAuthError('');
     try {
-      if (auth?.hasPassword) {
-        await api.authLogin(pwInput);
+      if (inviteToken && invitePreview?.valid) {
+        await api.acceptInvite({
+          token: inviteToken,
+          username: usernameInput,
+          displayName: displayNameInput,
+          password: pwInput,
+        });
+        window.history.replaceState({}, '', '/');
+        setInviteToken(null);
+        setInvitePreview(null);
+      } else if (!auth?.hasUsers && auth?.hasLegacyPassword) {
+        await api.upgradeAdmin({
+          currentPassword: pwInput,
+          username: usernameInput,
+          displayName: displayNameInput || auth.selfName || 'Admin',
+          newPassword: newPwInput || undefined,
+        });
+      } else if (!auth?.hasUsers && !auth?.hasLegacyPassword) {
+        await api.authSetup({
+          username: usernameInput || 'admin',
+          displayName: displayNameInput || 'You',
+          password: pwInput,
+        });
       } else {
-        await api.authSetup(pwInput);
+        await api.authLogin(usernameInput, pwInput);
       }
       setPwInput('');
+      setNewPwInput('');
       await loadApp();
     } catch (err) {
       setAuthError((err as Error).message);
@@ -222,26 +271,15 @@ export function App() {
     payload: SaveTransactionPayload,
     existingId?: string
   ) {
-    const actorId = activeMemberId || getSelfRoommateId(state?.roommates ?? []);
-    const enriched: SaveTransactionPayload = {
-      ...payload,
-      createdById: payload.createdById ?? actorId,
-      editedById: existingId ? (payload.editedById ?? actorId) : undefined,
-    };
     const next = existingId
-      ? await api.updateTransaction(existingId, enriched)
-      : await api.addTransaction(enriched);
+      ? await api.updateTransaction(existingId, payload)
+      : await api.addTransaction(payload);
     setState(next);
     showToast(existingId ? 'Updated' : 'Added');
   }
 
   async function handleSaveBatch(items: SaveTransactionPayload[]) {
-    const actorId = activeMemberId || getSelfRoommateId(state?.roommates ?? []);
-    const enriched = items.map((item) => ({
-      ...item,
-      createdById: item.createdById ?? actorId,
-    }));
-    const next = await api.addTransactionsBatch(enriched);
+    const next = await api.addTransactionsBatch(items);
     setState(next);
     showToast(`Added ${items.length} expenses`);
   }
@@ -249,7 +287,7 @@ export function App() {
   async function handleDeleteTransaction(id: string) {
     const next = await api.deleteTransaction(id);
     setState(next);
-    showToast('Deleted');
+    showToast('Deleted (undo available in Activity)');
   }
 
   if (loading) {
@@ -271,11 +309,16 @@ export function App() {
   }
 
   if (!auth?.authenticated) {
+    const isInvite = Boolean(inviteToken);
+    const isUpgrade = !isInvite && !auth?.hasUsers && auth?.hasLegacyPassword;
+    const isFreshSetup =
+      !isInvite && !auth?.hasUsers && !auth?.hasLegacyPassword;
+
     return (
       <div className="modal-backdrop">
         <form
           className="modal"
-          style={{ maxWidth: 370 }}
+          style={{ maxWidth: 400 }}
           onSubmit={handleAuthSubmit}
         >
           <div className="modal-header">
@@ -290,23 +333,90 @@ export function App() {
             </h2>
             <Lock size={16} className="muted" />
           </div>
+
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            {auth?.hasPassword
-              ? 'Enter house password to unlock.'
-              : 'Set a house password (min 4 chars).'}
+            {isInvite
+              ? invitePreview
+                ? `Join ${invitePreview.householdName}${invitePreview.roommateName ? ` as ${invitePreview.roommateName}` : ''}.`
+                : 'Checking invite link...'
+              : isUpgrade
+                ? 'Upgrade your house to individual accounts. Verify your current house password and pick a username.'
+                : isFreshSetup
+                  ? 'Create the household admin account.'
+                  : 'Sign in with your account.'}
           </p>
-          {authError && <div className="error-box">{authError}</div>}
+
+          {(authError || inviteError) && (
+            <div className="error-box">{authError || inviteError}</div>
+          )}
+
+          {(isInvite || isUpgrade || isFreshSetup) && (
+            <input
+              className="input"
+              placeholder="Display Name (e.g. Faisal)"
+              value={displayNameInput}
+              onChange={(e) => setDisplayNameInput(e.target.value)}
+            />
+          )}
+
+          <input
+            className="input"
+            placeholder="Username (e.g. faisal)"
+            autoComplete="username"
+            value={usernameInput}
+            onChange={(e) => setUsernameInput(e.target.value)}
+            autoFocus={!isInvite}
+          />
+
           <input
             type="password"
             className="input"
-            placeholder="Password"
+            placeholder={
+              isUpgrade ? 'Current house password' : 'Password (min 4 chars)'
+            }
+            autoComplete={isUpgrade || !auth?.hasUsers ? 'new-password' : 'current-password'}
             value={pwInput}
             onChange={(e) => setPwInput(e.target.value)}
-            autoFocus
           />
-          <button type="submit" className="btn btn-primary">
-            {auth?.hasPassword ? 'Unlock' : 'Set Password & Enter'}
+
+          {isUpgrade && (
+            <input
+              type="password"
+              className="input"
+              placeholder="New personal password (optional — leave blank to keep)"
+              autoComplete="new-password"
+              value={newPwInput}
+              onChange={(e) => setNewPwInput(e.target.value)}
+            />
+          )}
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={isInvite && !invitePreview?.valid}
+          >
+            {isInvite
+              ? 'Join & Enter'
+              : isUpgrade
+                ? 'Upgrade & Sign In'
+                : isFreshSetup
+                  ? 'Create Admin & Enter'
+                  : 'Sign In'}
           </button>
+
+          {isInvite && inviteError && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                window.history.replaceState({}, '', '/');
+                setInviteToken(null);
+                setInviteError('');
+              }}
+            >
+              Back to Sign In
+            </button>
+          )}
         </form>
       </div>
     );
@@ -314,10 +424,7 @@ export function App() {
 
   if (!state) return null;
 
-  const resolvedMemberId =
-    activeMemberId || getSelfRoommateId(state.roommates) || '';
-  const activeMember = state.roommates.find((r) => r.id === resolvedMemberId);
-
+  const activeMember = state.roommates.find((r) => r.id === activeMemberId);
   const activeTitle =
     NAV_ITEMS.find((n) => n.key === tab)?.label ?? 'Overview';
 
@@ -379,10 +486,10 @@ export function App() {
           <button
             className="nav-btn"
             onClick={handleLogout}
-            title="Sign out and require house password"
+            title="Sign out"
           >
             <Lock size={16} />
-            <span>Lock</span>
+            <span>Sign Out</span>
           </button>
         </div>
       </aside>
@@ -397,7 +504,11 @@ export function App() {
           <div className="topbar-actions">
             <div
               className="active-user-pill"
-              title="Currently active roommate (used for Paid By & Edited By)"
+              title={
+                auth.user
+                  ? `Signed in as @${auth.user.username} (${auth.user.role})`
+                  : 'Signed in'
+              }
             >
               <span
                 className="avatar"
@@ -408,27 +519,24 @@ export function App() {
                   background: activeMember?.color ?? '#0f172a',
                 }}
               >
-                {(activeMember?.name ?? 'Y').slice(0, 1).toUpperCase()}
+                {(auth.user?.displayName ?? activeMember?.name ?? 'Y')
+                  .slice(0, 1)
+                  .toUpperCase()}
               </span>
-              <span className="active-user-label">Active:</span>
-              <select
-                className="active-user-select"
-                value={resolvedMemberId}
-                onChange={(e) => selectMember(e.target.value)}
-                aria-label="Active roommate"
-              >
-                {state.roommates.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </select>
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {auth.user?.displayName ?? activeMember?.name ?? 'User'}
+              </span>
+              {isAdmin && (
+                <span className="pill" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                  Admin
+                </span>
+              )}
             </div>
 
             <button
               className="btn btn-ghost btn-sm"
               onClick={() => setShareOpen(true)}
-              title="Share"
+              title="Share & Invites"
             >
               <Share2 size={16} />
             </button>
@@ -454,10 +562,17 @@ export function App() {
           {tab === 'overview' && (
             <OverviewView
               state={state}
-              activeMemberId={resolvedMemberId}
+              activeMemberId={activeMemberId}
               onAddNew={() => openNewTxModal()}
               onEditTx={openEditTxModal}
               onQuickSettle={openQuickSettle}
+              onPayUpi={(from, to, amountCents) =>
+                setUpiTarget({ from, to, amountCents })
+              }
+              onPostRecurring={async (id) => {
+                setState(await api.postRecurring(id));
+                showToast('Recurring bill posted');
+              }}
               onNavigate={(nextTab) => setTab(nextTab)}
             />
           )}
@@ -465,30 +580,61 @@ export function App() {
           {tab === 'transactions' && (
             <TransactionsView
               state={state}
-              activeMemberId={resolvedMemberId}
+              activeMemberId={activeMemberId}
               onSaveTx={handleSaveTransaction}
               onEdit={openEditTxModal}
               onDelete={handleDeleteTransaction}
             />
           )}
 
+          {tab === 'recurring' && (
+            <RecurringView
+              state={state}
+              defaultMemberId={activeMemberId}
+              onCreate={async (payload) => {
+                setState(await api.createRecurring(payload));
+                showToast('Recurring bill saved');
+              }}
+              onToggle={async (id, active) => {
+                setState(await api.toggleRecurring(id, active));
+                showToast(active ? 'Resumed' : 'Paused');
+              }}
+              onDelete={async (id) => {
+                setState(await api.deleteRecurring(id));
+                showToast('Deleted');
+              }}
+              onPost={async (id, payload) => {
+                setState(await api.postRecurring(id, payload));
+                showToast('Posted to transactions');
+              }}
+            />
+          )}
+
           {tab === 'roommates' && (
             <RoommatesView
               state={state}
-              activeMemberId={resolvedMemberId}
-              onAddRoommate={async (name) => {
-                setState(await api.addRoommate(name));
+              activeMemberId={activeMemberId}
+              isAdmin={isAdmin}
+              onAddRoommate={async (name, upiId) => {
+                setState(await api.addRoommate(name, upiId));
                 showToast('Added');
+              }}
+              onUpdateRoommate={async (id, patch) => {
+                setState(await api.updateRoommate(id, patch));
+                showToast('Updated');
               }}
               onDeleteRoommate={async (id) => {
                 setState(await api.deleteRoommate(id));
                 showToast('Removed');
               }}
               onSettleUp={openQuickSettle}
+              onPayUpi={(from, to, amountCents) =>
+                setUpiTarget({ from, to, amountCents })
+              }
               onAddSharedExpense={() =>
                 openNewTxModal({
                   type: 'expense',
-                  paidById: resolvedMemberId,
+                  paidById: activeMemberId,
                 })
               }
               onEditTx={openEditTxModal}
@@ -511,6 +657,16 @@ export function App() {
           )}
 
           {tab === 'analytics' && <AnalyticsView state={state} />}
+
+          {tab === 'activity' && (
+            <ActivityView
+              entries={state.activityLog}
+              onRestoreDeleted={async (activityId) => {
+                setState(await api.restoreDeletedTransaction(activityId));
+                showToast('Transaction restored');
+              }}
+            />
+          )}
         </main>
       </div>
 
@@ -536,7 +692,7 @@ export function App() {
           currency={state.settings.currency}
           editingTx={editingTx}
           initialDraft={txDraft}
-          defaultMemberId={resolvedMemberId}
+          defaultMemberId={activeMemberId}
           onClose={() => setTxModalOpen(false)}
           onSave={handleSaveTransaction}
           onSaveBatch={handleSaveBatch}
@@ -544,17 +700,38 @@ export function App() {
         />
       )}
 
+      {upiTarget && (
+        <UpiQrModal
+          from={upiTarget.from}
+          to={upiTarget.to}
+          amountCents={upiTarget.amountCents}
+          currency={state.settings.currency}
+          householdName={state.settings.householdName}
+          onClose={() => setUpiTarget(null)}
+          onMarkSettled={() =>
+            openQuickSettle(
+              upiTarget.from.id,
+              upiTarget.to.id,
+              upiTarget.amountCents
+            )
+          }
+        />
+      )}
+
       {settingsOpen && (
         <SettingsModal
           state={state}
+          user={auth.user}
           onClose={() => setSettingsOpen(false)}
           onUpdateSettings={async (patch) => {
             setState(await api.updateSettings(patch));
             showToast('Saved');
           }}
-          onUpdateSelfName={async (id, name) => {
-            setState(await api.updateRoommate(id, name));
-            showToast('Saved');
+          onUpdateProfile={async (patch) => {
+            const res = await api.updateProfile(patch);
+            setAuth((curr) => (curr ? { ...curr, user: res.user } : curr));
+            setState(res.state);
+            showToast('Profile saved');
           }}
           onReset={async (mode) => {
             setState(await api.resetData(mode));
@@ -571,6 +748,7 @@ export function App() {
       {shareOpen && (
         <ShareModal
           state={state}
+          isAdmin={isAdmin}
           onClose={() => setShareOpen(false)}
           onUpdateHouseholdName={async (name) => {
             setState(await api.updateSettings({ householdName: name }));

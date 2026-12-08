@@ -1,23 +1,34 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import http from 'node:http';
-import { openDatabase, verifySessionToken } from '../server/db.ts';
+import {
+  openDatabase,
+  setAppPassword,
+  verifySessionToken,
+} from '../server/db.ts';
 import { createApp } from '../server/index.ts';
 
 async function startTestServer() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-test-'));
   const db = openDatabase(':memory:');
-  const app = createApp(db);
+  const app = createApp(db, { dataDir });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const address = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${address.port}`;
   return {
     baseUrl,
+    db,
+    dataDir,
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => {
           db.close();
+          fs.rmSync(dataDir, { recursive: true, force: true });
           resolve();
         });
       }),
@@ -78,7 +89,7 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
     });
     assert.equal(res.status, 400);
 
-    // 5. Add valid expense & edit as Alex
+    // 5. Add valid expense as admin, invite Alex, and have Alex edit it (authentic session attribution)
     res = await fetch(`${srv.baseUrl}/api/transactions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
@@ -98,9 +109,38 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
     state = await res.json();
     const txId = state.transactions[0].id;
 
+    // Invite Alex and accept invite
+    res = await fetch(`${srv.baseUrl}/api/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ roommateId: alexId }),
+    });
+    assert.equal(res.status, 201);
+    const invite = await res.json();
+
+    res = await fetch(`${srv.baseUrl}/api/auth/accept-invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: invite.token,
+        username: 'alex',
+        displayName: 'Alex',
+        password: 'alexpass123',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const alexCookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // Member cannot call admin-only invite list
+    res = await fetch(`${srv.baseUrl}/api/invites`, {
+      headers: { Cookie: alexCookie },
+    });
+    assert.equal(res.status, 403);
+
+    // Alex edits transaction -> server attributes editedById to alexId
     res = await fetch(`${srv.baseUrl}/api/transactions/${txId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      headers: { 'Content-Type': 'application/json', Cookie: alexCookie },
       body: JSON.stringify({
         type: 'expense',
         title: 'Tomato, Chilli Updated',
@@ -111,7 +151,6 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
         paidById: youId,
         splitMode: 'equal',
         splitInputs: [{ roommateId: youId }, { roommateId: alexId }],
-        editedById: alexId,
       }),
     });
     assert.equal(res.status, 200);
@@ -213,6 +252,104 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
     assert.equal(res.status, 200);
     const shareInfo = await res.json();
     assert.ok(shareInfo.publicUrl.startsWith('https://'));
+
+    // 9. Receipt upload & fetch + path traversal guard
+    const tinyPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    res = await fetch(`${srv.baseUrl}/api/receipts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ dataUrl: tinyPng }),
+    });
+    assert.equal(res.status, 201);
+    const { receiptPath } = await res.json();
+    assert.ok(receiptPath.endsWith('.png'));
+
+    res = await fetch(`${srv.baseUrl}/api/receipts/${receiptPath}`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+
+    // 10. Recurring bill creation & posting
+    res = await fetch(`${srv.baseUrl}/api/recurring`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({
+        title: 'Fiber Internet',
+        amountCents: 10000,
+        category: 'Internet & Bills',
+        paidById: youId,
+        splitMode: 'equal',
+        splitInputs: [{ roommateId: youId }, { roommateId: alexId }],
+        frequency: 'monthly',
+        dayOfMonth: 1,
+        isVariable: false,
+      }),
+    });
+    assert.equal(res.status, 201);
+    state = await res.json();
+    const recId = state.recurringBills[0].id;
+
+    res = await fetch(`${srv.baseUrl}/api/recurring/${recId}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ date: '2026-12-08' }),
+    });
+    assert.equal(res.status, 201);
+    state = await res.json();
+    assert.equal(state.recurringBills[0].lastPostedPeriod, '2026-12');
+
+    // 11. Delete transaction & restore via activity log
+    const deleteTargetId = state.transactions[0].id;
+    res = await fetch(`${srv.baseUrl}/api/transactions/${deleteTargetId}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    state = await res.json();
+    const delActivity = state.activityLog.find(
+      (a: { action: string; entityId: string }) =>
+        a.action === 'tx_deleted' && a.entityId === deleteTargetId
+    );
+    assert.ok(delActivity);
+
+    res = await fetch(
+      `${srv.baseUrl}/api/activity/${delActivity.id}/restore`,
+      {
+        method: 'POST',
+        headers: { Cookie: cookieHeader },
+      }
+    );
+    assert.equal(res.status, 200);
+    state = await res.json();
+    assert.ok(
+      state.transactions.some((t: { id: string }) => t.id === deleteTargetId)
+    );
+
+    // 12. Roommate archiving blocked with non-zero balance
+    res = await fetch(`${srv.baseUrl}/api/roommates/${alexId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(res.status, 400);
+
+    // 13. Server SQLite backup creation & listing
+    res = await fetch(`${srv.baseUrl}/api/backups`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(res.status, 201);
+    const backupInfo = await res.json();
+    assert.ok(backupInfo.filename.endsWith('.db'));
+
+    res = await fetch(`${srv.baseUrl}/api/backups`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(res.status, 200);
+    const backupList = await res.json();
+    assert.ok(backupList.length >= 1);
   } finally {
     await srv.close();
   }
@@ -328,16 +465,50 @@ test('VPS security hardening: headers, malformed JSON, Origin check, rate limit,
       const failRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'wrong' }),
+        body: JSON.stringify({ username: 'admin', password: 'wrong' }),
       });
       assert.equal(failRes.status, 401);
     }
     const blockedRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'newhouse456' }),
+      body: JSON.stringify({ username: 'admin', password: 'newhouse456' }),
     });
     assert.equal(blockedRes.status, 429);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Legacy house password upgrades cleanly to Level 1 admin account preserving data', async () => {
+  const srv = await startTestServer();
+  try {
+    setAppPassword(srv.db, 'legacy123');
+    let res = await fetch(`${srv.baseUrl}/api/auth/status`);
+    let status = await res.json();
+    assert.equal(status.hasUsers, false);
+    assert.equal(status.hasLegacyPassword, true);
+
+    res = await fetch(`${srv.baseUrl}/api/auth/upgrade-admin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: 'legacy123',
+        username: 'faisal',
+        displayName: 'Faisal',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    res = await fetch(`${srv.baseUrl}/api/auth/status`, {
+      headers: { Cookie: cookie },
+    });
+    status = await res.json();
+    assert.equal(status.hasUsers, true);
+    assert.equal(status.authenticated, true);
+    assert.equal(status.user.username, 'faisal');
+    assert.equal(status.user.role, 'admin');
   } finally {
     await srv.close();
   }

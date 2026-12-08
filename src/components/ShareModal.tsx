@@ -1,29 +1,37 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Lock, Share2, X } from 'lucide-react';
+import { Check, Copy, Link2, Lock, Share2, Trash2, UserPlus, X } from 'lucide-react';
 import { api } from '../api.ts';
 import type { ShareInfo } from '../api.ts';
-import type { LedgerState } from '../../shared/types.ts';
+import type { InviteInfo, LedgerState } from '../../shared/types.ts';
 
 interface ShareModalProps {
   state: LedgerState;
+  isAdmin: boolean;
   onClose: () => void;
   onUpdateHouseholdName: (name: string) => Promise<void>;
 }
 
 export function ShareModal({
   state,
+  isAdmin,
   onClose,
   onUpdateHouseholdName,
 }: ShareModalProps) {
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null);
+  const [invites, setInvites] = useState<InviteInfo[]>([]);
+  const [inviteTargetId, setInviteTargetId] = useState<string>('');
   const [householdName, setHouseholdName] = useState(
     state.settings.householdName
   );
   const [copiedKey, setCopiedKey] = useState('');
+  const [error, setError] = useState('');
 
   useEffect(() => {
     api.getShareInfo().then(setShareInfo).catch(() => {});
-  }, [state.settings.householdName]);
+    if (isAdmin) {
+      api.listInvites().then(setInvites).catch(() => {});
+    }
+  }, [state.settings.householdName, isAdmin]);
 
   const browserOrigin =
     typeof window !== 'undefined' ? window.location.origin : '';
@@ -45,6 +53,10 @@ export function ShareModal({
     return `${baseOrigin}/?${params.toString()}`;
   }
 
+  function buildInviteUrl(token: string) {
+    return `${baseOrigin}/?invite=${encodeURIComponent(token)}`;
+  }
+
   async function copyText(key: string, text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -55,38 +67,67 @@ export function ShareModal({
     }
   }
 
+  async function handleCreateInvite() {
+    setError('');
+    try {
+      const created = await api.createInvite(inviteTargetId || null);
+      setInvites((prev) => [created, ...prev]);
+      await copyText(`inv-${created.id}`, buildInviteUrl(created.token));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleRevokeInvite(id: string) {
+    setError('');
+    try {
+      await api.revokeInvite(id);
+      setInvites((prev) => prev.filter((i) => i.id !== id));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  const unlinkedRoommates = state.roommates.filter(
+    (r) => !r.archived && !r.linkedUsername
+  );
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Share2 size={17} /> Share
+            <Share2 size={17} /> Share & Invites
           </h2>
           <button className="btn btn-ghost btn-sm" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
 
-        <div className="field">
-          <label>House Name</label>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              className="input"
-              value={householdName}
-              onChange={(e) => setHouseholdName(e.target.value)}
-            />
-            <button
-              className="btn"
-              onClick={() => onUpdateHouseholdName(householdName)}
-            >
-              Save
-            </button>
+        {error && <div className="error-box">{error}</div>}
+
+        {isAdmin && (
+          <div className="field">
+            <label>House Name</label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="input"
+                value={householdName}
+                onChange={(e) => setHouseholdName(e.target.value)}
+              />
+              <button
+                className="btn"
+                onClick={() => onUpdateHouseholdName(householdName)}
+              >
+                Save
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         <div
           style={{
-            border: '1px solid var(--border)',
+            border: '1px solid var(--border-hairline)',
             borderRadius: 'var(--radius-sm)',
             padding: 12,
             display: 'flex',
@@ -101,7 +142,7 @@ export function ShareModal({
               alignItems: 'center',
             }}
           >
-            <strong style={{ fontSize: 13 }}>Roommate Link</strong>
+            <strong style={{ fontSize: 13 }}>App Link</strong>
             <button
               className="btn btn-sm btn-primary"
               onClick={() => copyText('general', buildLink())}
@@ -129,29 +170,102 @@ export function ShareModal({
           >
             {buildLink()}
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {state.roommates.map((r) => {
-              const key = `rm-${r.id}`;
-              return (
-                <button
-                  key={r.id}
-                  className="btn btn-sm"
-                  onClick={() => copyText(key, buildLink(r.id))}
-                >
-                  {copiedKey === key ? (
-                    <>
-                      <Check size={12} /> {r.name}
-                    </>
-                  ) : (
-                    <>
-                      <Copy size={12} /> {r.name}
-                    </>
-                  )}
-                </button>
-              );
-            })}
-          </div>
         </div>
+
+        {isAdmin && (
+          <div
+            style={{
+              border: '1px solid var(--border-hairline)',
+              borderRadius: 'var(--radius-sm)',
+              padding: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <strong
+              style={{
+                fontSize: 13,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <UserPlus size={14} /> Invite Roommate Account
+            </strong>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <select
+                className="select"
+                value={inviteTargetId}
+                onChange={(e) => setInviteTargetId(e.target.value)}
+              >
+                <option value="">New roommate (let them enter name)</option>
+                {unlinkedRoommates.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    Claim profile: {r.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={handleCreateInvite}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                <Link2 size={13} /> Create & Copy
+              </button>
+            </div>
+
+            {invites.filter((i) => !i.usedAt).length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {invites
+                  .filter((i) => !i.usedAt)
+                  .slice(0, 5)
+                  .map((inv) => (
+                    <div
+                      key={inv.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        fontSize: 12,
+                        background: 'var(--surface-subtle)',
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                      }}
+                    >
+                      <span>
+                        {inv.roommateName
+                          ? `For ${inv.roommateName}`
+                          : 'New roommate'}{' '}
+                        • expires {inv.expiresAt.slice(0, 10)}
+                      </span>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() =>
+                            copyText(`inv-${inv.id}`, buildInviteUrl(inv.token))
+                          }
+                        >
+                          {copiedKey === `inv-${inv.id}` ? (
+                            <Check size={12} />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                        </button>
+                        <button
+                          className="btn btn-ghost btn-sm btn-danger"
+                          onClick={() => handleRevokeInvite(inv.id)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
 
         <div
           style={{
@@ -165,7 +279,9 @@ export function ShareModal({
           }}
         >
           <Lock size={14} />
-          <span>Roommates enter the house password to unlock and edit.</span>
+          <span>
+            Each roommate signs in with their own account via an invite link.
+          </span>
         </div>
 
         <div className="modal-footer">

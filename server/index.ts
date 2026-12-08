@@ -4,27 +4,61 @@ import fs from 'node:fs';
 import os from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  acceptInviteAndCreateUser,
   clearAllData,
+  createAdminAndLinkSelf,
   createId,
+  createInvite,
   createSessionToken,
+  createUserSession,
+  deleteUserSession,
   getLedgerState,
+  getSelfRoommateIdFromDb,
+  getUserById,
+  getUserByUsername,
+  getValidInviteByToken,
   hasAppPassword,
+  hasUsers,
+  listInvites,
+  logActivity,
   openDatabase,
   pickAvatarColor,
   rotateSessionSecret,
   seedDemoData,
   setAppPassword,
   updateSettingsInDb,
+  updateUserPassword,
   verifyAppPassword,
+  verifyPasswordHash,
   verifySessionToken,
+  verifyUserSession,
   withTransaction,
 } from './db.ts';
 import {
   calculateSplits,
+  computeRoommateBalances,
+  formatMoney,
+  getCurrentPeriodKey,
   isValidIsoDate,
+  todayIsoDate,
   transactionsToCsv,
 } from '../shared/finance.ts';
-import type { LedgerState, SplitMode, Transaction } from '../shared/types.ts';
+import {
+  deleteReceiptFile,
+  ensureDailyBackup,
+  listDatabaseBackups,
+  resolveBackupFile,
+  resolveReceiptFile,
+  runDatabaseBackup,
+  saveReceiptDataUrl,
+} from './storage.ts';
+import type {
+  AuthUser,
+  LedgerState,
+  RecurringFrequency,
+  SplitMode,
+  Transaction,
+} from '../shared/types.ts';
 
 const MAX_PASSWORD_LEN = 128;
 const MAX_NAME_LEN = 60;
@@ -38,8 +72,13 @@ const MAX_IMPORT_ITEMS = 20_000;
 const AUTH_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 10;
 
-export function createApp(db: DatabaseSync) {
+export function createApp(
+  db: DatabaseSync,
+  options?: { dataDir?: string }
+) {
   const app = express();
+  const dataDir =
+    options?.dataDir ?? path.resolve(process.cwd(), 'data');
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
@@ -58,7 +97,7 @@ export function createApp(db: DatabaseSync) {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   const authAttempts = new Map<string, { count: number; resetAt: number }>();
 
@@ -124,19 +163,67 @@ export function createApp(db: DatabaseSync) {
     return map;
   };
 
-  const isAuthenticated = (req: express.Request): boolean => {
-    if (!hasAppPassword(db)) return false;
+  const getAuthUser = (req: express.Request): AuthUser | null => {
     const cookies = getCookies(req);
-    return verifySessionToken(db, cookies.ledger_session);
+    const token = cookies.ledger_session;
+    if (!token) return null;
+    if (hasUsers(db)) {
+      return verifyUserSession(db, token);
+    }
+    if (hasAppPassword(db) && verifySessionToken(db, token)) {
+      const selfId = getSelfRoommateIdFromDb(db);
+      return {
+        id: 'legacy_admin',
+        username: 'admin',
+        displayName: 'Admin',
+        role: 'admin',
+        roommateId: selfId,
+      };
+    }
+    return null;
   };
 
-  const setSessionCookie = (req: express.Request, res: express.Response) => {
-    const token = createSessionToken(db);
+  const isAuthenticated = (req: express.Request): boolean =>
+    Boolean(getAuthUser(req));
+
+  const requireAdmin = (
+    req: express.Request,
+    res: express.Response
+  ): AuthUser | null => {
+    const user = getAuthUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    if (user.role !== 'admin') {
+      res.status(403).json({ error: 'Admin permission required.' });
+      return null;
+    }
+    return user;
+  };
+
+  const writeCookie = (
+    req: express.Request,
+    res: express.Response,
+    token: string,
+    maxAge = 2592000
+  ) => {
     const secureFlag = req.secure ? '; Secure' : '';
     res.setHeader(
       'Set-Cookie',
-      `ledger_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureFlag}`
+      `ledger_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureFlag}`
     );
+  };
+
+  const setSessionCookie = (
+    req: express.Request,
+    res: express.Response,
+    userId?: string
+  ) => {
+    const token = userId
+      ? createUserSession(db, userId)
+      : createSessionToken(db);
+    writeCookie(req, res, token);
   };
 
   const sseClients = new Set<express.Response>();
@@ -183,18 +270,27 @@ export function createApp(db: DatabaseSync) {
 
   app.get('/api/auth/status', (req, res) => {
     const state = getLedgerState(db);
+    const usersExist = hasUsers(db);
+    const legacyPassword = !usersExist && hasAppPassword(db);
+    const user = getAuthUser(req);
+    const selfName =
+      state.roommates.find((r) => r.isSelf)?.name ?? 'Admin';
     res.json({
-      hasPassword: hasAppPassword(db),
-      authenticated: isAuthenticated(req),
+      hasUsers: usersExist,
+      hasPassword: usersExist || hasAppPassword(db),
+      hasLegacyPassword: legacyPassword,
+      authenticated: Boolean(user),
+      user,
+      selfName,
       householdName: state.settings.householdName,
     });
   });
 
   app.post('/api/auth/setup', (req, res) => {
     if (isAuthRateLimited(req, res)) return;
-    if (hasAppPassword(db)) {
+    if (hasUsers(db) || hasAppPassword(db)) {
       recordAuthAttempt(req);
-      res.status(400).json({ error: 'Password is already configured.' });
+      res.status(400).json({ error: 'Account setup is already completed.' });
       return;
     }
     const password = String(req.body?.password ?? '');
@@ -205,14 +301,106 @@ export function createApp(db: DatabaseSync) {
       });
       return;
     }
-    setAppPassword(db, password);
-    clearAuthAttempts(req);
-    setSessionCookie(req, res);
-    res.status(201).json({ ok: true });
+    const username = String(req.body?.username ?? 'admin');
+    const displayName = String(req.body?.displayName ?? 'You');
+    try {
+      const user = createAdminAndLinkSelf(db, {
+        username,
+        displayName,
+        password,
+      });
+      logActivity(db, {
+        actorUserId: user.id,
+        actorName: user.displayName,
+        action: 'user_joined',
+        entityType: 'user',
+        entityId: user.id,
+        summary: `${user.displayName} created the household admin account`,
+      });
+      clearAuthAttempts(req);
+      setSessionCookie(req, res, user.id);
+      res.status(201).json({ ok: true, user });
+    } catch (err) {
+      recordAuthAttempt(req);
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/upgrade-admin', (req, res) => {
+    if (isAuthRateLimited(req, res)) return;
+    if (hasUsers(db) || !hasAppPassword(db)) {
+      res.status(400).json({ error: 'Account migration is not available.' });
+      return;
+    }
+    const currentPassword = String(req.body?.currentPassword ?? '');
+    if (
+      currentPassword.length > MAX_PASSWORD_LEN ||
+      !verifyAppPassword(db, currentPassword)
+    ) {
+      recordAuthAttempt(req);
+      res.status(401).json({ error: 'Current house password is incorrect.' });
+      return;
+    }
+    const nextPassword = req.body?.newPassword
+      ? String(req.body.newPassword)
+      : currentPassword;
+    if (nextPassword.length < 4 || nextPassword.length > MAX_PASSWORD_LEN) {
+      res.status(400).json({
+        error: `Password must be between 4 and ${MAX_PASSWORD_LEN} characters.`,
+      });
+      return;
+    }
+    const selfRow = db
+      .prepare('SELECT name FROM roommates WHERE is_self = 1 LIMIT 1')
+      .get() as { name: string } | undefined;
+    const username = String(req.body?.username ?? '');
+    const displayName = String(
+      req.body?.displayName ?? selfRow?.name ?? 'Admin'
+    );
+    try {
+      const user = createAdminAndLinkSelf(db, {
+        username,
+        displayName,
+        password: nextPassword,
+      });
+      logActivity(db, {
+        actorUserId: user.id,
+        actorName: user.displayName,
+        action: 'user_joined',
+        entityType: 'user',
+        entityId: user.id,
+        summary: `${user.displayName} upgraded house to individual accounts`,
+      });
+      clearAuthAttempts(req);
+      setSessionCookie(req, res, user.id);
+      res.status(201).json({ ok: true, user });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.post('/api/auth/login', (req, res) => {
     if (isAuthRateLimited(req, res)) return;
+    if (hasUsers(db)) {
+      const username = String(req.body?.username ?? '');
+      const password = String(req.body?.password ?? '');
+      const userRecord = username ? getUserByUsername(db, username) : null;
+      if (
+        !userRecord ||
+        password.length > MAX_PASSWORD_LEN ||
+        !verifyPasswordHash(password, userRecord.passwordHash)
+      ) {
+        recordAuthAttempt(req);
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+      clearAuthAttempts(req);
+      setSessionCookie(req, res, userRecord.id);
+      const { passwordHash: _pw, ...user } = userRecord;
+      res.json({ ok: true, user });
+      return;
+    }
+
     if (!hasAppPassword(db)) {
       recordAuthAttempt(req);
       res.status(400).json({ error: 'Password not set yet.' });
@@ -233,22 +421,102 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const secureFlag = req.secure ? '; Secure' : '';
-    res.setHeader(
-      'Set-Cookie',
-      `ledger_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`
-    );
+    const cookies = getCookies(req);
+    deleteUserSession(db, cookies.ledger_session);
+    writeCookie(req, res, '', 0);
     res.json({ ok: true });
   });
 
+  app.get('/api/auth/invite/:token', (req, res) => {
+    const invite = getValidInviteByToken(db, req.params.token);
+    if (!invite) {
+      res.status(404).json({ error: 'Invite link is invalid or expired.' });
+      return;
+    }
+    const state = getLedgerState(db);
+    res.json({
+      valid: true,
+      householdName: state.settings.householdName,
+      roommateId: invite.roommateId,
+      roommateName: invite.roommateName,
+      role: invite.role,
+      expiresAt: invite.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/accept-invite', (req, res) => {
+    if (isAuthRateLimited(req, res)) return;
+    const token = String(req.body?.token ?? '');
+    const username = String(req.body?.username ?? '');
+    const displayName = String(req.body?.displayName ?? '');
+    const password = String(req.body?.password ?? '');
+    if (password.length < 4 || password.length > MAX_PASSWORD_LEN) {
+      res.status(400).json({
+        error: `Password must be between 4 and ${MAX_PASSWORD_LEN} characters.`,
+      });
+      return;
+    }
+    try {
+      const user = acceptInviteAndCreateUser(db, {
+        token,
+        username,
+        displayName,
+        password,
+      });
+      logActivity(db, {
+        actorUserId: user.id,
+        actorName: user.displayName,
+        action: 'user_joined',
+        entityType: 'user',
+        entityId: user.id,
+        summary: `${user.displayName} (@${user.username}) joined the house`,
+      });
+      clearAuthAttempts(req);
+      setSessionCookie(req, res, user.id);
+      broadcastUpdate();
+      res.status(201).json({ ok: true, user });
+    } catch (err) {
+      recordAuthAttempt(req);
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/auth/password', (req, res) => {
-    if (!isAuthenticated(req)) {
+    const authUser = getAuthUser(req);
+    if (!authUser) {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
     if (isAuthRateLimited(req, res)) return;
     const currentPassword = String(req.body?.currentPassword ?? '');
     const newPassword = String(req.body?.newPassword ?? '');
+
+    if (authUser.id !== 'legacy_admin') {
+      const row = db
+        .prepare('SELECT password_hash FROM users WHERE id = ?')
+        .get(authUser.id) as { password_hash: string } | undefined;
+      if (
+        !row ||
+        currentPassword.length > MAX_PASSWORD_LEN ||
+        !verifyPasswordHash(currentPassword, row.password_hash)
+      ) {
+        recordAuthAttempt(req);
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      if (newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LEN) {
+        res.status(400).json({
+          error: `New password must be between 4 and ${MAX_PASSWORD_LEN} characters.`,
+        });
+        return;
+      }
+      updateUserPassword(db, authUser.id, newPassword);
+      clearAuthAttempts(req);
+      setSessionCookie(req, res, authUser.id);
+      res.json({ ok: true });
+      return;
+    }
+
     if (
       currentPassword.length > MAX_PASSWORD_LEN ||
       !verifyAppPassword(db, currentPassword)
@@ -268,6 +536,54 @@ export function createApp(db: DatabaseSync) {
     clearAuthAttempts(req);
     setSessionCookie(req, res);
     res.json({ ok: true });
+  });
+
+  app.patch('/api/auth/profile', (req, res) => {
+    const authUser = getAuthUser(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const displayName =
+      typeof req.body?.displayName === 'string'
+        ? req.body.displayName.trim().slice(0, MAX_NAME_LEN)
+        : '';
+    const upiId =
+      typeof req.body?.upiId === 'string'
+        ? req.body.upiId.trim().slice(0, 100)
+        : undefined;
+
+    withTransaction(db, () => {
+      if (displayName && authUser.id !== 'legacy_admin') {
+        db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(
+          displayName,
+          authUser.id
+        );
+      }
+      if (authUser.roommateId) {
+        if (displayName && upiId !== undefined) {
+          db.prepare(
+            'UPDATE roommates SET name = ?, upi_id = ? WHERE id = ?'
+          ).run(displayName, upiId, authUser.roommateId);
+        } else if (displayName) {
+          db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(
+            displayName,
+            authUser.roommateId
+          );
+        } else if (upiId !== undefined) {
+          db.prepare('UPDATE roommates SET upi_id = ? WHERE id = ?').run(
+            upiId,
+            authUser.roommateId
+          );
+        }
+      }
+    });
+    broadcastUpdate();
+    const updatedUser =
+      authUser.id === 'legacy_admin'
+        ? authUser
+        : (getUserById(db, authUser.id) ?? authUser);
+    res.json({ user: updatedUser, state: getLedgerState(db) });
   });
 
   // Protect all remaining /api routes
@@ -326,7 +642,40 @@ export function createApp(db: DatabaseSync) {
     res.json(getLedgerState(db));
   });
 
+  app.get('/api/invites', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    res.json(listInvites(db));
+  });
+
+  app.post('/api/invites', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    try {
+      const roommateId = req.body?.roommateId
+        ? String(req.body.roommateId).trim()
+        : null;
+      const ttlDays = Math.min(30, Math.max(1, Number(req.body?.ttlDays ?? 7)));
+      const invite = createInvite(db, {
+        roommateId,
+        createdByUserId: admin.id,
+        ttlDays,
+      });
+      res.status(201).json(invite);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/invites/:id', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    db.prepare('DELETE FROM invites WHERE id = ?').run(req.params.id);
+    res.json({ ok: true });
+  });
+
   app.post('/api/roommates', (req, res) => {
+    const authUser = getAuthUser(req);
     const name = String(req.body?.name ?? '').trim();
     if (!name || name.length > MAX_NAME_LEN) {
       res.status(400).json({
@@ -343,17 +692,50 @@ export function createApp(db: DatabaseSync) {
     const color = /^#[0-9a-fA-F]{6}$/.test(rawColor)
       ? rawColor
       : pickAvatarColor(existing.count);
+    const upiId =
+      typeof req.body?.upiId === 'string'
+        ? req.body.upiId.trim().slice(0, 100)
+        : '';
     const createdAt = new Date().toISOString();
     db.prepare(
-      'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, 0, ?, ?)'
-    ).run(id, name, color, createdAt);
+      'INSERT INTO roommates (id, name, is_self, color, upi_id, archived, created_at) VALUES (?, ?, 0, ?, ?, 0, ?)'
+    ).run(id, name, color, upiId, createdAt);
+    logActivity(db, {
+      actorUserId: authUser?.id ?? null,
+      actorName: authUser?.displayName ?? 'System',
+      action: 'roommate_added',
+      entityType: 'roommate',
+      entityId: id,
+      summary: `Added roommate ${name}`,
+    });
     broadcastUpdate();
     res.status(201).json(getLedgerState(db));
   });
 
   app.patch('/api/roommates/:id', (req, res) => {
+    const authUser = getAuthUser(req);
     const { id } = req.params;
-    const name = String(req.body?.name ?? '').trim();
+    const existing = db
+      .prepare('SELECT id, name, is_self, color, upi_id, archived FROM roommates WHERE id = ?')
+      .get(id) as
+      | {
+          id: string;
+          name: string;
+          is_self: number;
+          color: string;
+          upi_id: string;
+          archived: number;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Roommate not found.' });
+      return;
+    }
+
+    const name =
+      req.body?.name !== undefined
+        ? String(req.body.name).trim()
+        : existing.name;
     if (!name || name.length > MAX_NAME_LEN) {
       res.status(400).json({
         error: `Name must be between 1 and ${MAX_NAME_LEN} characters.`,
@@ -362,31 +744,76 @@ export function createApp(db: DatabaseSync) {
     }
     const rawColor =
       typeof req.body?.color === 'string' ? req.body.color.trim() : '';
-    const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : null;
-    if (color) {
-      db.prepare('UPDATE roommates SET name = ?, color = ? WHERE id = ?').run(
-        name,
-        color,
-        id
-      );
-    } else {
-      db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(name, id);
+    const color = /^#[0-9a-fA-F]{6}$/.test(rawColor)
+      ? rawColor
+      : existing.color;
+    const upiId =
+      req.body?.upiId !== undefined
+        ? String(req.body.upiId).trim().slice(0, 100)
+        : existing.upi_id;
+
+    let archived = existing.archived;
+    if (typeof req.body?.archived === 'boolean') {
+      if (req.body.archived && existing.is_self) {
+        res.status(400).json({ error: 'Cannot archive primary profile.' });
+        return;
+      }
+      if (req.body.archived) {
+        const current = getLedgerState(db);
+        const bal = computeRoommateBalances(
+          current.roommates,
+          current.transactions
+        ).find((b) => b.roommateId === id);
+        if (bal && bal.netCents !== 0) {
+          res.status(400).json({
+            error: `Settle ${existing.name}'s balance (${formatMoney(bal.netCents, current.settings.currency, true)}) before archiving.`,
+          });
+          return;
+        }
+      }
+      archived = req.body.archived ? 1 : 0;
+    }
+
+    db.prepare(
+      'UPDATE roommates SET name = ?, color = ?, upi_id = ?, archived = ? WHERE id = ?'
+    ).run(name, color, upiId, archived, id);
+
+    if (typeof req.body?.archived === 'boolean' && archived !== existing.archived) {
+      logActivity(db, {
+        actorUserId: authUser?.id ?? null,
+        actorName: authUser?.displayName ?? 'System',
+        action: archived ? 'roommate_archived' : 'roommate_unarchived',
+        entityType: 'roommate',
+        entityId: id,
+        summary: `${archived ? 'Archived' : 'Restored'} roommate ${name}`,
+      });
     }
     broadcastUpdate();
     res.json(getLedgerState(db));
   });
 
   app.delete('/api/roommates/:id', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const { id } = req.params;
     const row = db
-      .prepare('SELECT is_self FROM roommates WHERE id = ?')
-      .get(id) as { is_self: number } | undefined;
+      .prepare('SELECT is_self, name FROM roommates WHERE id = ?')
+      .get(id) as { is_self: number; name: string } | undefined;
     if (!row) {
       res.status(404).json({ error: 'Roommate not found.' });
       return;
     }
     if (row.is_self) {
       res.status(400).json({ error: 'Cannot delete primary profile.' });
+      return;
+    }
+    const linkedUser = db
+      .prepare('SELECT id FROM users WHERE roommate_id = ?')
+      .get(id);
+    if (linkedUser) {
+      res.status(400).json({
+        error: 'Cannot delete a roommate linked to a user account. Archive instead.',
+      });
       return;
     }
     const usedInTx = db
@@ -406,7 +833,7 @@ export function createApp(db: DatabaseSync) {
     if (usedInTx || inSplits) {
       res.status(400).json({
         error:
-          'This roommate is part of existing expenses. Remove or edit those expenses first.',
+          'This roommate is part of existing expenses. Archive them instead once settled.',
       });
       return;
     }
@@ -416,12 +843,33 @@ export function createApp(db: DatabaseSync) {
     res.json(getLedgerState(db));
   });
 
+  app.post('/api/receipts', (req, res) => {
+    try {
+      const dataUrl = String(req.body?.dataUrl ?? '');
+      const saved = saveReceiptDataUrl(dataDir, dataUrl);
+      res.status(201).json({ receiptPath: saved.filename });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/receipts/:filename', (req, res) => {
+    const resolved = resolveReceiptFile(dataDir, req.params.filename);
+    if (!resolved) {
+      res.status(404).json({ error: 'Receipt not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', resolved.mime);
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.sendFile(resolved.filePath);
+  });
+
   const insertTxRow = (tx: Transaction) => {
     db.prepare(
       `INSERT INTO transactions (
         id, scope, type, title, quantity, amount_cents, category, date, notes,
-        paid_by_id, settlement_to_id, split_mode, splits_json, created_by_id, created_at
-      ) VALUES (?, 'roommate', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        paid_by_id, settlement_to_id, split_mode, splits_json, receipt_path, created_by_id, created_at
+      ) VALUES (?, 'roommate', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       tx.id,
       tx.type,
@@ -435,6 +883,7 @@ export function createApp(db: DatabaseSync) {
       tx.settlementToId,
       tx.splitMode,
       JSON.stringify(tx.splits),
+      tx.receiptPath ?? null,
       tx.createdById ?? null,
       tx.createdAt
     );
@@ -442,13 +891,34 @@ export function createApp(db: DatabaseSync) {
 
   app.post('/api/transactions', (req, res) => {
     try {
+      const authUser = getAuthUser(req);
       const roommateIds = new Set(
         (
           db.prepare('SELECT id FROM roommates').all() as Array<{ id: string }>
         ).map((r) => r.id)
       );
-      const tx = validateAndBuildTransaction(req.body, roommateIds);
+      const forcedCreatedBy =
+        authUser?.roommateId && roommateIds.has(authUser.roommateId)
+          ? authUser.roommateId
+          : undefined;
+      const tx = validateAndBuildTransaction(
+        req.body,
+        roommateIds,
+        undefined,
+        undefined,
+        forcedCreatedBy,
+        dataDir
+      );
       insertTxRow(tx);
+      const curr = getLedgerState(db);
+      logActivity(db, {
+        actorUserId: authUser?.id ?? null,
+        actorName: authUser?.displayName ?? 'System',
+        action: 'tx_created',
+        entityType: 'transaction',
+        entityId: tx.id,
+        summary: `Added ${tx.type}: ${tx.title} (${formatMoney(tx.amountCents, curr.settings.currency)})`,
+      });
       broadcastUpdate();
       res.status(201).json(getLedgerState(db));
     } catch (err) {
@@ -458,6 +928,7 @@ export function createApp(db: DatabaseSync) {
 
   app.post('/api/transactions/batch', (req, res) => {
     try {
+      const authUser = getAuthUser(req);
       const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
       if (rawItems.length === 0) {
         res.status(400).json({ error: 'Add at least one expense item.' });
@@ -474,11 +945,22 @@ export function createApp(db: DatabaseSync) {
           db.prepare('SELECT id FROM roommates').all() as Array<{ id: string }>
         ).map((r) => r.id)
       );
+      const forcedCreatedBy =
+        authUser?.roommateId && roommateIds.has(authUser.roommateId)
+          ? authUser.roommateId
+          : undefined;
 
       const built: Transaction[] = rawItems.map(
         (item: Record<string, unknown>, idx: number) => {
           try {
-            return validateAndBuildTransaction(item, roommateIds);
+            return validateAndBuildTransaction(
+              item,
+              roommateIds,
+              undefined,
+              undefined,
+              forcedCreatedBy,
+              dataDir
+            );
           } catch (err) {
             throw new Error(`Row ${idx + 1}: ${(err as Error).message}`);
           }
@@ -489,6 +971,16 @@ export function createApp(db: DatabaseSync) {
         for (const tx of built) {
           insertTxRow(tx);
         }
+        const curr = getLedgerState(db);
+        const total = built.reduce((s, t) => s + t.amountCents, 0);
+        logActivity(db, {
+          actorUserId: authUser?.id ?? null,
+          actorName: authUser?.displayName ?? 'System',
+          action: 'tx_created',
+          entityType: 'transaction',
+          entityId: built[0].id,
+          summary: `Batch added ${built.length} expenses (${formatMoney(total, curr.settings.currency)})`,
+        });
       });
 
       broadcastUpdate();
@@ -500,10 +992,20 @@ export function createApp(db: DatabaseSync) {
 
   app.put('/api/transactions/:id', (req, res) => {
     try {
+      const authUser = getAuthUser(req);
       const { id } = req.params;
       const existing = db
-        .prepare('SELECT created_at, created_by_id FROM transactions WHERE id = ?')
-        .get(id) as { created_at: string; created_by_id: string | null } | undefined;
+        .prepare('SELECT * FROM transactions WHERE id = ?')
+        .get(id) as
+        | {
+            title: string;
+            amount_cents: number;
+            date: string;
+            receipt_path: string | null;
+            created_at: string;
+            created_by_id: string | null;
+          }
+        | undefined;
       if (!existing) {
         res.status(404).json({ error: 'Transaction not found.' });
         return;
@@ -518,11 +1020,15 @@ export function createApp(db: DatabaseSync) {
         roommateIds,
         id,
         existing.created_at,
-        existing.created_by_id
+        existing.created_by_id,
+        dataDir
       );
-      const rawEditedById = req.body?.editedById
-        ? String(req.body.editedById)
-        : null;
+      const rawEditedById =
+        authUser?.roommateId && roommateIds.has(authUser.roommateId)
+          ? authUser.roommateId
+          : req.body?.editedById
+            ? String(req.body.editedById)
+            : null;
       const editedById =
         rawEditedById && roommateIds.has(rawEditedById) ? rawEditedById : null;
       const editedAt = new Date().toISOString();
@@ -530,7 +1036,7 @@ export function createApp(db: DatabaseSync) {
         `UPDATE transactions SET
           type = ?, title = ?, quantity = ?, amount_cents = ?, category = ?, date = ?,
           notes = ?, paid_by_id = ?, settlement_to_id = ?, split_mode = ?, splits_json = ?,
-          edited_by_id = ?, edited_at = ?
+          receipt_path = ?, edited_by_id = ?, edited_at = ?
          WHERE id = ?`
       ).run(
         tx.type,
@@ -544,10 +1050,35 @@ export function createApp(db: DatabaseSync) {
         tx.settlementToId,
         tx.splitMode,
         JSON.stringify(tx.splits),
+        tx.receiptPath ?? null,
         editedById,
         editedAt,
         id
       );
+      if (existing.receipt_path && existing.receipt_path !== tx.receiptPath) {
+        deleteReceiptFile(dataDir, existing.receipt_path);
+      }
+      const curr = getLedgerState(db);
+      logActivity(db, {
+        actorUserId: authUser?.id ?? null,
+        actorName: authUser?.displayName ?? 'System',
+        action: 'tx_updated',
+        entityType: 'transaction',
+        entityId: id,
+        summary: `Updated "${tx.title}" (${formatMoney(existing.amount_cents, curr.settings.currency)} → ${formatMoney(tx.amountCents, curr.settings.currency)})`,
+        details: {
+          before: {
+            title: existing.title,
+            amountCents: existing.amount_cents,
+            date: existing.date,
+          },
+          after: {
+            title: tx.title,
+            amountCents: tx.amountCents,
+            date: tx.date,
+          },
+        },
+      });
       broadcastUpdate();
       res.json(getLedgerState(db));
     } catch (err) {
@@ -556,9 +1087,315 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.delete('/api/transactions/:id', (req, res) => {
-    db.prepare('DELETE FROM transactions WHERE id = ?').run(req.params.id);
+    const authUser = getAuthUser(req);
+    const { id } = req.params;
+    const row = db
+      .prepare('SELECT * FROM transactions WHERE id = ?')
+      .get(id) as
+      | {
+          id: string;
+          type: 'expense' | 'settlement';
+          title: string;
+          quantity: number;
+          amount_cents: number;
+          category: string;
+          date: string;
+          notes: string;
+          paid_by_id: string;
+          settlement_to_id: string | null;
+          split_mode: SplitMode | null;
+          splits_json: string;
+          receipt_path: string | null;
+          created_by_id: string | null;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Transaction not found.' });
+      return;
+    }
+
+    const curr = getLedgerState(db);
+    const snapshot: Transaction = {
+      id: row.id,
+      type: row.type === 'settlement' ? 'settlement' : 'expense',
+      title: row.title,
+      quantity: row.quantity ?? 1,
+      amountCents: row.amount_cents,
+      category: row.category,
+      date: row.date,
+      notes: row.notes,
+      paidById: row.paid_by_id,
+      settlementToId: row.settlement_to_id,
+      splitMode: row.split_mode,
+      splits: JSON.parse(row.splits_json || '[]'),
+      receiptPath: row.receipt_path,
+      createdById: row.created_by_id,
+      createdAt: row.created_at,
+    };
+
+    withTransaction(db, () => {
+      db.prepare('DELETE FROM transactions WHERE id = ?').run(id);
+      logActivity(db, {
+        actorUserId: authUser?.id ?? null,
+        actorName: authUser?.displayName ?? 'System',
+        action: 'tx_deleted',
+        entityType: 'transaction',
+        entityId: id,
+        summary: `Deleted "${row.title}" (${formatMoney(row.amount_cents, curr.settings.currency)})`,
+        details: { snapshot, restored: false },
+      });
+    });
+
     broadcastUpdate();
     res.json(getLedgerState(db));
+  });
+
+  app.post('/api/activity/:id/restore', (req, res) => {
+    const authUser = getAuthUser(req);
+    const row = db
+      .prepare('SELECT * FROM activity_log WHERE id = ?')
+      .get(req.params.id) as
+      | {
+          id: string;
+          action: string;
+          details_json: string | null;
+        }
+      | undefined;
+    if (!row || row.action !== 'tx_deleted' || !row.details_json) {
+      res.status(404).json({ error: 'Deleted transaction record not found.' });
+      return;
+    }
+    const parsed = JSON.parse(row.details_json) as {
+      snapshot?: Transaction;
+      restored?: boolean;
+    };
+    if (!parsed.snapshot || parsed.restored) {
+      res.status(400).json({ error: 'Transaction was already restored.' });
+      return;
+    }
+    const snap = parsed.snapshot;
+    const exists = db
+      .prepare('SELECT id FROM transactions WHERE id = ?')
+      .get(snap.id);
+    if (exists) {
+      res.status(400).json({ error: 'Transaction already exists.' });
+      return;
+    }
+
+    withTransaction(db, () => {
+      insertTxRow(snap);
+      db.prepare('UPDATE activity_log SET details_json = ? WHERE id = ?').run(
+        JSON.stringify({ ...parsed, restored: true }),
+        row.id
+      );
+      logActivity(db, {
+        actorUserId: authUser?.id ?? null,
+        actorName: authUser?.displayName ?? 'System',
+        action: 'tx_restored',
+        entityType: 'transaction',
+        entityId: snap.id,
+        summary: `Restored "${snap.title}"`,
+      });
+    });
+
+    broadcastUpdate();
+    res.json(getLedgerState(db));
+  });
+
+  app.post('/api/recurring', (req, res) => {
+    try {
+      const authUser = getAuthUser(req);
+      const roommateIds = new Set(
+        (
+          db.prepare('SELECT id FROM roommates').all() as Array<{ id: string }>
+        ).map((r) => r.id)
+      );
+      const title = String(req.body?.title ?? '').trim();
+      const amountCents = Math.round(Number(req.body?.amountCents ?? 0));
+      const category = String(req.body?.category ?? 'Rent & Utilities').trim() || 'Other';
+      const paidById = String(req.body?.paidById ?? '');
+      const frequency: RecurringFrequency =
+        req.body?.frequency === 'weekly' ? 'weekly' : 'monthly';
+      const dayOfMonth = Math.min(
+        28,
+        Math.max(1, Math.round(Number(req.body?.dayOfMonth ?? 1)))
+      );
+      const isVariable = req.body?.isVariable ? 1 : 0;
+      const notes = String(req.body?.notes ?? '').trim().slice(0, MAX_NOTES_LEN);
+      if (!title || title.length > MAX_TITLE_LEN) {
+        throw new Error(`Title must be 1–${MAX_TITLE_LEN} chars.`);
+      }
+      if (!Number.isFinite(amountCents) || amountCents <= 0 || amountCents > MAX_AMOUNT_CENTS) {
+        throw new Error('Amount must be greater than zero.');
+      }
+      if (!roommateIds.has(paidById)) {
+        throw new Error('Select a valid payer.');
+      }
+      const splitMode: SplitMode =
+        req.body?.splitMode === 'exact' ||
+        req.body?.splitMode === 'percent' ||
+        req.body?.splitMode === 'shares'
+          ? req.body.splitMode
+          : 'equal';
+      const rawInputs = Array.isArray(req.body?.splitInputs)
+        ? (req.body.splitInputs as Array<{ roommateId: string; value?: number }>).filter(
+            (s) => roommateIds.has(s.roommateId)
+          )
+        : [];
+      const splits = calculateSplits(amountCents, splitMode, rawInputs);
+      const id = createId('rec');
+      db.prepare(
+        `INSERT INTO recurring_bills (
+          id, title, amount_cents, category, paid_by_id, split_mode, splits_json,
+          frequency, day_of_month, is_variable, active, notes, created_by_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      ).run(
+        id,
+        title,
+        amountCents,
+        category,
+        paidById,
+        splitMode,
+        JSON.stringify(splits),
+        frequency,
+        dayOfMonth,
+        isVariable,
+        notes,
+        authUser?.roommateId ?? null,
+        new Date().toISOString()
+      );
+      broadcastUpdate();
+      res.status(201).json(getLedgerState(db));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/recurring/:id', (req, res) => {
+    const existing = db
+      .prepare('SELECT id, active FROM recurring_bills WHERE id = ?')
+      .get(req.params.id) as { id: string; active: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Recurring bill not found.' });
+      return;
+    }
+    const active =
+      typeof req.body?.active === 'boolean'
+        ? req.body.active
+          ? 1
+          : 0
+        : existing.active;
+    db.prepare('UPDATE recurring_bills SET active = ? WHERE id = ?').run(
+      active,
+      req.params.id
+    );
+    broadcastUpdate();
+    res.json(getLedgerState(db));
+  });
+
+  app.delete('/api/recurring/:id', (req, res) => {
+    db.prepare('DELETE FROM recurring_bills WHERE id = ?').run(req.params.id);
+    broadcastUpdate();
+    res.json(getLedgerState(db));
+  });
+
+  app.post('/api/recurring/:id/post', (req, res) => {
+    try {
+      const authUser = getAuthUser(req);
+      const bill = db
+        .prepare('SELECT * FROM recurring_bills WHERE id = ?')
+        .get(req.params.id) as
+        | {
+            id: string;
+            title: string;
+            amount_cents: number;
+            category: string;
+            paid_by_id: string;
+            split_mode: SplitMode;
+            splits_json: string;
+            frequency: RecurringFrequency;
+            notes: string;
+          }
+        | undefined;
+      if (!bill) {
+        res.status(404).json({ error: 'Recurring bill not found.' });
+        return;
+      }
+      const date =
+        typeof req.body?.date === 'string' && isValidIsoDate(req.body.date)
+          ? req.body.date
+          : todayIsoDate();
+      const amountCents =
+        req.body?.amountCents !== undefined
+          ? Math.round(Number(req.body.amountCents))
+          : bill.amount_cents;
+      const roommateIds = new Set(
+        (
+          db.prepare('SELECT id FROM roommates').all() as Array<{ id: string }>
+        ).map((r) => r.id)
+      );
+      const existingSplits = JSON.parse(bill.splits_json || '[]') as Array<{
+        roommateId: string;
+        value?: number;
+        amountCents: number;
+      }>;
+      const splitInputs = existingSplits
+        .filter((s) => roommateIds.has(s.roommateId))
+        .map((s) => ({
+          roommateId: s.roommateId,
+          value:
+            bill.split_mode === 'exact' && amountCents === bill.amount_cents
+              ? s.amountCents
+              : s.value,
+        }));
+      const modeToUse: SplitMode =
+        bill.split_mode === 'exact' && amountCents !== bill.amount_cents
+          ? 'equal'
+          : bill.split_mode;
+
+      const tx = validateAndBuildTransaction(
+        {
+          type: 'expense',
+          title: bill.title,
+          quantity: 1,
+          amountCents,
+          category: bill.category,
+          date,
+          notes: bill.notes,
+          paidById: bill.paid_by_id,
+          splitMode: modeToUse,
+          splitInputs,
+        },
+        roommateIds,
+        undefined,
+        undefined,
+        authUser?.roommateId ?? null,
+        dataDir
+      );
+      const periodKey = getCurrentPeriodKey(bill.frequency, date);
+
+      withTransaction(db, () => {
+        insertTxRow(tx);
+        db.prepare(
+          'UPDATE recurring_bills SET last_posted_period = ? WHERE id = ?'
+        ).run(periodKey, bill.id);
+        const curr = getLedgerState(db);
+        logActivity(db, {
+          actorUserId: authUser?.id ?? null,
+          actorName: authUser?.displayName ?? 'System',
+          action: 'recurring_posted',
+          entityType: 'recurring_bill',
+          entityId: bill.id,
+          summary: `Posted recurring "${bill.title}" (${formatMoney(tx.amountCents, curr.settings.currency)})`,
+        });
+      });
+
+      broadcastUpdate();
+      res.status(201).json(getLedgerState(db));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.post('/api/budgets', (req, res) => {
@@ -598,12 +1435,52 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.patch('/api/settings', (req, res) => {
-    updateSettingsInDb(db, req.body ?? {});
+    const authUser = getAuthUser(req);
+    const patch = req.body ?? {};
+    const onlyTheme =
+      patch.theme !== undefined &&
+      patch.currency === undefined &&
+      patch.householdName === undefined;
+    if (!onlyTheme && authUser && authUser.role !== 'admin') {
+      res.status(403).json({ error: 'Only admin can update household settings.' });
+      return;
+    }
+    updateSettingsInDb(db, patch);
     broadcastUpdate();
     res.json(getLedgerState(db));
   });
 
+  app.get('/api/backups', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    res.json(listDatabaseBackups(dataDir));
+  });
+
+  app.post('/api/backups', async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    try {
+      const info = await runDatabaseBackup(db, dataDir, 'manual');
+      res.status(201).json(info);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/backups/:filename', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const filePath = resolveBackupFile(dataDir, req.params.filename);
+    if (!filePath) {
+      res.status(404).json({ error: 'Backup not found.' });
+      return;
+    }
+    res.download(filePath, req.params.filename);
+  });
+
   app.post('/api/data/reset', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const mode = req.body?.mode === 'demo' ? 'demo' : 'empty';
     if (mode === 'demo') {
       seedDemoData(db);
@@ -615,6 +1492,8 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.post('/api/data/import', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const incoming = req.body as Partial<LedgerState>;
     if (
       !Array.isArray(incoming?.roommates) ||
@@ -645,6 +1524,8 @@ export function createApp(db: DatabaseSync) {
           name,
           isSelf: Boolean(r?.isSelf),
           color,
+          upiId: typeof r?.upiId === 'string' ? r.upiId.trim().slice(0, 100) : '',
+          archived: Boolean(r?.archived),
           createdAt:
             typeof r?.createdAt === 'string' && r.createdAt
               ? r.createdAt
@@ -676,7 +1557,8 @@ export function createApp(db: DatabaseSync) {
           typeof tx?.createdById === 'string' &&
             importedRoommateIds.has(tx.createdById)
             ? tx.createdById
-            : null
+            : null,
+          dataDir
         );
         const editedById =
           typeof tx?.editedById === 'string' &&
@@ -717,17 +1599,25 @@ export function createApp(db: DatabaseSync) {
         `);
 
         const insRm = db.prepare(
-          'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, ?, ?, ?)'
+          'INSERT INTO roommates (id, name, is_self, color, upi_id, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
         );
         for (const r of normalizedRoommates) {
-          insRm.run(r.id, r.name, r.isSelf ? 1 : 0, r.color, r.createdAt);
+          insRm.run(
+            r.id,
+            r.name,
+            r.isSelf ? 1 : 0,
+            r.color,
+            r.upiId,
+            r.archived ? 1 : 0,
+            r.createdAt
+          );
         }
 
         const insTx = db.prepare(
           `INSERT INTO transactions (
             id, scope, type, title, quantity, amount_cents, category, date, notes,
-            paid_by_id, settlement_to_id, split_mode, splits_json, created_by_id, edited_by_id, edited_at, created_at
-          ) VALUES (?, 'roommate', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            paid_by_id, settlement_to_id, split_mode, splits_json, receipt_path, created_by_id, edited_by_id, edited_at, created_at
+          ) VALUES (?, 'roommate', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const tx of normalizedTxs) {
           insTx.run(
@@ -743,6 +1633,7 @@ export function createApp(db: DatabaseSync) {
             tx.settlementToId,
             tx.splitMode,
             JSON.stringify(tx.splits),
+            tx.receiptPath ?? null,
             tx.createdById ?? null,
             tx.editedById,
             tx.editedAt,
@@ -819,7 +1710,8 @@ function validateAndBuildTransaction(
   validRoommateIds: Set<string>,
   forcedId?: string,
   forcedCreatedAt?: string,
-  forcedCreatedById?: string | null
+  forcedCreatedById?: string | null,
+  dataDir?: string
 ): Transaction {
   const type = body?.type === 'settlement' ? 'settlement' : 'expense';
   const title = String(body?.title ?? '').trim();
@@ -830,6 +1722,14 @@ function validateAndBuildTransaction(
   const date = String(body?.date ?? '').trim();
   const notes = String(body?.notes ?? '').trim();
   const paidById = body?.paidById ? String(body.paidById) : '';
+  const rawReceiptPath =
+    typeof body?.receiptPath === 'string' && body.receiptPath.trim()
+      ? body.receiptPath.trim()
+      : null;
+  const receiptPath =
+    rawReceiptPath && dataDir && resolveReceiptFile(dataDir, rawReceiptPath)
+      ? rawReceiptPath
+      : null;
   const rawCreatedBy =
     forcedCreatedById !== undefined
       ? forcedCreatedById
@@ -891,6 +1791,7 @@ function validateAndBuildTransaction(
       settlementToId,
       splitMode: null,
       splits: [],
+      receiptPath,
       createdById,
       createdAt: forcedCreatedAt ?? new Date().toISOString(),
     };
@@ -924,6 +1825,7 @@ function validateAndBuildTransaction(
     settlementToId: null,
     splitMode,
     splits,
+    receiptPath,
     createdById,
     createdAt: forcedCreatedAt ?? new Date().toISOString(),
   };
@@ -934,14 +1836,31 @@ const isDirectRun =
   path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
 
 if (isDirectRun) {
-  const db = openDatabase(process.env.DB_PATH ?? process.env.LEDGER_DB_PATH);
-  const app = createApp(db);
+  const dbPath =
+    process.env.DB_PATH ??
+    process.env.LEDGER_DB_PATH ??
+    path.resolve(process.cwd(), 'data', 'ledger.db');
+  const dataDir = path.dirname(path.resolve(dbPath));
+  const db = openDatabase(dbPath);
+  const app = createApp(db, { dataDir });
   const port = Number(process.env.PORT ?? 3001);
+
+  ensureDailyBackup(db, dataDir).catch((err) => {
+    console.error('Initial daily backup failed:', err);
+  });
+  const backupTimer = setInterval(() => {
+    ensureDailyBackup(db, dataDir).catch((err) => {
+      console.error('Scheduled daily backup failed:', err);
+    });
+  }, 6 * 60 * 60 * 1000);
+  backupTimer.unref();
+
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`exp running on http://localhost:${port}`);
   });
 
   const shutdown = () => {
+    clearInterval(backupTimer);
     server.close(() => {
       db.close();
       process.exit(0);

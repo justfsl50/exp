@@ -1,18 +1,38 @@
 import { useState } from 'react';
-import { Check, Pencil, Plus, Share2, Trash2, UserPlus } from 'lucide-react';
 import {
+  Archive,
+  ArchiveRestore,
+  Check,
+  Copy,
+  Pencil,
+  Plus,
+  QrCode,
+  Share2,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import {
+  buildWhatsAppMonthlySummary,
   computeRoommateBalances,
   formatMoney,
   simplifyDebts,
+  todayIsoDate,
 } from '../../shared/finance.ts';
-import type { LedgerState, Transaction } from '../../shared/types.ts';
+import type { LedgerState, Roommate, Transaction } from '../../shared/types.ts';
 
 interface RoommatesViewProps {
   state: LedgerState;
   activeMemberId: string;
-  onAddRoommate?: (name: string) => Promise<void>;
+  isAdmin: boolean;
+  onAddRoommate?: (name: string, upiId?: string) => Promise<void>;
+  onUpdateRoommate?: (
+    id: string,
+    patch: { name?: string; upiId?: string; archived?: boolean }
+  ) => Promise<void>;
   onDeleteRoommate?: (id: string) => Promise<void>;
   onSettleUp: (fromId: string, toId: string, amountCents: number) => void;
+  onPayUpi: (from: Roommate, to: Roommate, amountCents: number) => void;
   onAddSharedExpense: () => void;
   onEditTx: (tx: Transaction) => void;
   onOpenShare?: () => void;
@@ -21,20 +41,30 @@ interface RoommatesViewProps {
 export function RoommatesView({
   state,
   activeMemberId,
+  isAdmin,
   onAddRoommate,
+  onUpdateRoommate,
   onDeleteRoommate,
   onSettleUp,
+  onPayUpi,
   onAddSharedExpense,
   onEditTx,
   onOpenShare,
 }: RoommatesViewProps) {
   const [newName, setNewName] = useState('');
+  const [newUpi, setNewUpi] = useState('');
+  const [editingRmId, setEditingRmId] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editUpi, setEditUpi] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
   const [error, setError] = useState('');
   const { currency } = state.settings;
 
   const roommateById = new Map(state.roommates.map((r) => [r.id, r]));
   const balances = computeRoommateBalances(state.roommates, state.transactions);
   const simplifiedDebts = simplifyDebts(balances);
+  const archivedCount = state.roommates.filter((r) => r.archived).length;
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -42,8 +72,33 @@ export function RoommatesView({
     setError('');
     if (!newName.trim()) return;
     try {
-      await onAddRoommate(newName.trim());
+      await onAddRoommate(newName.trim(), newUpi.trim() || undefined);
       setNewName('');
+      setNewUpi('');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleSaveEdit(id: string) {
+    if (!onUpdateRoommate) return;
+    setError('');
+    try {
+      await onUpdateRoommate(id, {
+        name: editName.trim(),
+        upiId: editUpi.trim(),
+      });
+      setEditingRmId('');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleArchiveToggle(rm: Roommate) {
+    if (!onUpdateRoommate) return;
+    setError('');
+    try {
+      await onUpdateRoommate(rm.id, { archived: !rm.archived });
     } catch (err) {
       setError((err as Error).message);
     }
@@ -59,6 +114,20 @@ export function RoommatesView({
     }
   }
 
+  async function copySummary() {
+    const text = buildWhatsAppMonthlySummary(
+      state,
+      todayIsoDate().slice(0, 7)
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 1800);
+    } catch {
+      window.prompt('Summary:', text);
+    }
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {error && <div className="error-box">{error}</div>}
@@ -67,7 +136,15 @@ export function RoommatesView({
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">Balances</h3>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {archivedCount > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setShowArchived((s) => !s)}
+                >
+                  {showArchived ? 'Hide Archived' : `Archived (${archivedCount})`}
+                </button>
+              )}
               {onOpenShare && (
                 <button className="btn btn-sm" onClick={onOpenShare}>
                   <Share2 size={14} /> Share
@@ -86,52 +163,125 @@ export function RoommatesView({
             {balances.map((b) => {
               const rm = roommateById.get(b.roommateId);
               if (!rm) return null;
+              if (rm.archived && !showArchived) return null;
+              const isEditing = editingRmId === rm.id;
               return (
                 <div key={rm.id} className="list-row">
-                  <div className="row-main">
+                  <div className="row-main" style={{ flex: 1 }}>
                     <div
                       className="avatar"
                       style={{ background: rm.color || '#111827' }}
                     >
                       {rm.name.slice(0, 1).toUpperCase()}
                     </div>
-                    <div>
-                      <div className="row-title">
-                        {rm.name}{' '}
-                        {rm.id === activeMemberId && (
-                          <span className="pill">Active</span>
-                        )}
-                      </div>
-                      <div className="row-sub tabular">
-                        Paid {formatMoney(b.paidCents, currency)} • Share{' '}
-                        {formatMoney(b.shareCents, currency)}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="row-right">
-                    <span
-                      className={`row-amount tabular ${
-                        b.netCents > 0
-                          ? 'positive-text'
-                          : b.netCents < 0
-                            ? 'negative-text'
-                            : 'muted'
-                      }`}
-                    >
-                      {b.netCents === 0
-                        ? 'Settled'
-                        : formatMoney(b.netCents, currency, true)}
-                    </span>
-                    {!rm.isSelf && onDeleteRoommate && (
-                      <button
-                        className="btn btn-ghost btn-sm btn-danger"
-                        title="Remove"
-                        onClick={() => handleRemove(rm.id)}
+                    {isEditing ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                          flex: 1,
+                        }}
                       >
-                        <Trash2 size={14} />
-                      </button>
+                        <input
+                          className="input"
+                          style={{ maxWidth: 140, padding: '4px 8px' }}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="Name"
+                        />
+                        <input
+                          className="input"
+                          style={{ maxWidth: 170, padding: '4px 8px' }}
+                          value={editUpi}
+                          onChange={(e) => setEditUpi(e.target.value)}
+                          placeholder="UPI ID (optional)"
+                        />
+                        <button
+                          className="btn btn-sm btn-primary"
+                          onClick={() => handleSaveEdit(rm.id)}
+                        >
+                          <Check size={13} />
+                        </button>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setEditingRmId('')}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="row-title">
+                          {rm.name}{' '}
+                          {rm.id === activeMemberId && (
+                            <span className="pill pill-positive">You</span>
+                          )}
+                          {rm.linkedUsername && (
+                            <span className="pill">@{rm.linkedUsername}</span>
+                          )}
+                          {rm.archived && <span className="pill">Archived</span>}
+                        </div>
+                        <div className="row-sub tabular">
+                          Paid {formatMoney(b.paidCents, currency)} • Share{' '}
+                          {formatMoney(b.shareCents, currency)}
+                          {rm.upiId ? ` • UPI: ${rm.upiId}` : ''}
+                        </div>
+                      </div>
                     )}
                   </div>
+                  {!isEditing && (
+                    <div className="row-right">
+                      <span
+                        className={`row-amount tabular ${
+                          b.netCents > 0
+                            ? 'positive-text'
+                            : b.netCents < 0
+                              ? 'negative-text'
+                              : 'muted'
+                        }`}
+                      >
+                        {b.netCents === 0
+                          ? 'Settled'
+                          : formatMoney(b.netCents, currency, true)}
+                      </span>
+                      {onUpdateRoommate && (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          title="Edit name / UPI ID"
+                          onClick={() => {
+                            setEditingRmId(rm.id);
+                            setEditName(rm.name);
+                            setEditUpi(rm.upiId ?? '');
+                          }}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
+                      {!rm.isSelf && onUpdateRoommate && (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          title={rm.archived ? 'Unarchive' : 'Archive'}
+                          onClick={() => handleArchiveToggle(rm)}
+                        >
+                          {rm.archived ? (
+                            <ArchiveRestore size={14} />
+                          ) : (
+                            <Archive size={14} />
+                          )}
+                        </button>
+                      )}
+                      {!rm.isSelf && isAdmin && onDeleteRoommate && (
+                        <button
+                          className="btn btn-ghost btn-sm btn-danger"
+                          title="Delete"
+                          onClick={() => handleRemove(rm.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -140,13 +290,26 @@ export function RoommatesView({
           {onAddRoommate && (
             <form
               onSubmit={handleAdd}
-              style={{ display: 'flex', gap: 8, marginTop: 14 }}
+              style={{
+                display: 'flex',
+                gap: 8,
+                marginTop: 14,
+                flexWrap: 'wrap',
+              }}
             >
               <input
                 className="input"
+                style={{ flex: 1, minWidth: 140 }}
                 placeholder="Add roommate..."
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 140 }}
+                placeholder="UPI ID (optional)"
+                value={newUpi}
+                onChange={(e) => setNewUpi(e.target.value)}
               />
               <button type="submit" className="btn">
                 <UserPlus size={14} /> Add
@@ -158,6 +321,10 @@ export function RoommatesView({
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">Settlements</h3>
+            <button className="btn btn-sm" onClick={copySummary}>
+              {copiedSummary ? <Check size={13} /> : <Copy size={13} />}
+              {copiedSummary ? 'Copied' : 'WhatsApp Summary'}
+            </button>
           </div>
 
           {simplifiedDebts.length === 0 ? (
@@ -182,6 +349,14 @@ export function RoommatesView({
                       <span className="row-amount tabular">
                         {formatMoney(debt.amountCents, currency)}
                       </span>
+                      {from && to && to.upiId && (
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => onPayUpi(from, to, debt.amountCents)}
+                        >
+                          <QrCode size={13} /> Pay
+                        </button>
+                      )}
                       <button
                         className="btn btn-sm btn-primary"
                         onClick={() =>

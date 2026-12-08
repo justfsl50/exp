@@ -1,8 +1,20 @@
-import { ArrowRight, Plus, Users } from 'lucide-react';
+import { useState } from 'react';
 import {
+  ArrowRight,
+  CalendarClock,
+  Check,
+  Copy,
+  Paperclip,
+  Plus,
+  QrCode,
+  Users,
+} from 'lucide-react';
+import {
+  buildWhatsAppMonthlySummary,
   computeBudgetStatuses,
   computeRoommateBalances,
   formatMoney,
+  isRecurringDue,
   simplifyDebts,
   todayIsoDate,
 } from '../../shared/finance.ts';
@@ -14,7 +26,11 @@ interface OverviewViewProps {
   onAddNew: () => void;
   onEditTx: (tx: Transaction) => void;
   onQuickSettle: (fromId: string, toId: string, amountCents: number) => void;
-  onNavigate: (tab: 'transactions' | 'roommates' | 'budgets') => void;
+  onPayUpi: (from: Roommate, to: Roommate, amountCents: number) => void;
+  onPostRecurring: (id: string) => Promise<void>;
+  onNavigate: (
+    tab: 'transactions' | 'roommates' | 'budgets' | 'recurring'
+  ) => void;
 }
 
 export function OverviewView({
@@ -23,26 +39,30 @@ export function OverviewView({
   onAddNew,
   onEditTx,
   onQuickSettle,
+  onPayUpi,
+  onPostRecurring,
   onNavigate,
 }: OverviewViewProps) {
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [postingId, setPostingId] = useState('');
   const { currency } = state.settings;
   const currentMonth = todayIsoDate().slice(0, 7);
 
   const roommateById = new Map<string, Roommate>(
     state.roommates.map((r) => [r.id, r])
   );
+  const activeRoommates = state.roommates.filter((r) => !r.archived);
 
   const monthTxs = state.transactions.filter((tx) =>
     tx.date.startsWith(currentMonth)
   );
-
   const monthExpenseTxs = monthTxs.filter((tx) => tx.type === 'expense');
   const sharedMonthTotalCents = monthExpenseTxs.reduce(
     (sum, tx) => sum + tx.amountCents,
     0
   );
   const averagePerPersonCents = Math.round(
-    sharedMonthTotalCents / Math.max(1, state.roommates.length)
+    sharedMonthTotalCents / Math.max(1, activeRoommates.length)
   );
 
   const monthStatsById = new Map<
@@ -68,6 +88,13 @@ export function OverviewView({
   const balanceById = new Map(allBalances.map((b) => [b.roommateId, b]));
   const simplifiedDebts = simplifyDebts(allBalances);
 
+  const myMonthStats = monthStatsById.get(activeMemberId) ?? {
+    paidCents: 0,
+    shareCents: 0,
+  };
+  const myNetCents = balanceById.get(activeMemberId)?.netCents ?? 0;
+
+  const dueBills = state.recurringBills.filter((b) => isRecurringDue(b));
   const recentTxs = state.transactions.slice(0, 7);
 
   const overallBudget = computeBudgetStatuses(
@@ -75,6 +102,26 @@ export function OverviewView({
     state.transactions,
     currentMonth
   ).find((b) => b.budget.category === '__overall__');
+
+  const visibleRoommates = state.roommates.filter((rm) => {
+    if (!rm.archived) return true;
+    const ms = monthStatsById.get(rm.id);
+    const net = balanceById.get(rm.id)?.netCents ?? 0;
+    return (
+      (ms?.paidCents ?? 0) > 0 || (ms?.shareCents ?? 0) > 0 || net !== 0
+    );
+  });
+
+  async function copyMonthlySummary() {
+    const text = buildWhatsAppMonthlySummary(state, currentMonth);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 1800);
+    } catch {
+      window.prompt('Monthly summary:', text);
+    }
+  }
 
   return (
     <>
@@ -86,16 +133,32 @@ export function OverviewView({
           </span>
           <span className="stat-meta">
             {monthExpenseTxs.length}{' '}
-            {monthExpenseTxs.length === 1 ? 'entry' : 'entries'}
+            {monthExpenseTxs.length === 1 ? 'entry' : 'entries'} • Avg{' '}
+            {formatMoney(averagePerPersonCents, currency)} / person
           </span>
         </div>
 
         <div className="stat-card">
-          <span className="stat-label">Average Per Person</span>
+          <span className="stat-label">My Share ({currentMonth})</span>
           <span className="stat-value tabular">
-            {formatMoney(averagePerPersonCents, currency)}
+            {formatMoney(myMonthStats.shareCents, currency)}
           </span>
-          <span className="stat-meta">{state.roommates.length} roommates</span>
+          <span className="stat-meta tabular">
+            Paid {formatMoney(myMonthStats.paidCents, currency)} • Net{' '}
+            <strong
+              className={
+                myNetCents > 0
+                  ? 'positive-text'
+                  : myNetCents < 0
+                    ? 'negative-text'
+                    : ''
+              }
+            >
+              {myNetCents === 0
+                ? 'Settled'
+                : formatMoney(myNetCents, currency, true)}
+            </strong>
+          </span>
         </div>
 
         <div
@@ -143,19 +206,93 @@ export function OverviewView({
         </div>
       </div>
 
+      {dueBills.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3
+              className="card-title"
+              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+            >
+              <CalendarClock size={16} /> Due Recurring Bills ({dueBills.length})
+            </h3>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => onNavigate('recurring')}
+            >
+              Manage <ArrowRight size={14} />
+            </button>
+          </div>
+          <div className="list-rows">
+            {dueBills.map((bill) => (
+              <div key={bill.id} className="list-row">
+                <div className="row-main">
+                  <div>
+                    <div className="row-title">
+                      {bill.title}{' '}
+                      {bill.isVariable && (
+                        <span className="pill pill-warning">Variable</span>
+                      )}
+                    </div>
+                    <div className="row-sub">
+                      {roommateById.get(bill.paidById)?.name ?? 'Roommate'} •{' '}
+                      {bill.category}
+                    </div>
+                  </div>
+                </div>
+                <div className="row-right">
+                  <span className="row-amount tabular">
+                    {formatMoney(bill.amountCents, currency)}
+                  </span>
+                  {bill.isVariable ? (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => onNavigate('recurring')}
+                    >
+                      Confirm & Post
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      disabled={postingId === bill.id}
+                      onClick={async () => {
+                        setPostingId(bill.id);
+                        try {
+                          await onPostRecurring(bill.id);
+                        } finally {
+                          setPostingId('');
+                        }
+                      }}
+                    >
+                      <Check size={13} />{' '}
+                      {postingId === bill.id ? 'Posting...' : 'Post'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
-          <h3 className="card-title">All Roommates ({currentMonth})</h3>
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => onNavigate('roommates')}
-          >
-            <Users size={14} /> Manage
-          </button>
+          <h3 className="card-title">Roommates ({currentMonth})</h3>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button className="btn btn-ghost btn-sm" onClick={copyMonthlySummary}>
+              {copiedSummary ? <Check size={14} /> : <Copy size={14} />}
+              {copiedSummary ? 'Copied' : 'Summary'}
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => onNavigate('roommates')}
+            >
+              <Users size={14} /> Manage
+            </button>
+          </div>
         </div>
 
         <div className="list-rows">
-          {state.roommates.map((rm) => {
+          {visibleRoommates.map((rm) => {
             const monthStats = monthStatsById.get(rm.id) ?? {
               paidCents: 0,
               shareCents: 0,
@@ -174,8 +311,9 @@ export function OverviewView({
                     <div className="row-title">
                       {rm.name}{' '}
                       {rm.id === activeMemberId && (
-                        <span className="pill pill-positive">Active</span>
+                        <span className="pill pill-positive">You</span>
                       )}
+                      {rm.archived && <span className="pill">Archived</span>}
                     </div>
                     <div className="row-sub tabular">
                       Paid {formatMoney(monthStats.paidCents, currency)} • Share{' '}
@@ -255,6 +393,13 @@ export function OverviewView({
                         <div className="row-title">
                           {qty > 1 && tx.type === 'expense' ? `${qty}× ` : ''}
                           {tx.title}
+                          {tx.receiptPath && (
+                            <Paperclip
+                              size={12}
+                              className="muted"
+                              style={{ marginLeft: 5, verticalAlign: 'middle' }}
+                            />
+                          )}
                         </div>
                         <div className="row-sub">
                           <span>{tx.date}</span>
@@ -323,6 +468,15 @@ export function OverviewView({
                       <span className="row-amount tabular">
                         {formatMoney(debt.amountCents, currency)}
                       </span>
+                      {from && to && to.upiId && (
+                        <button
+                          className="btn btn-sm"
+                          title="Pay with UPI QR"
+                          onClick={() => onPayUpi(from, to, debt.amountCents)}
+                        >
+                          <QrCode size={13} /> Pay
+                        </button>
+                      )}
                       <button
                         className="btn btn-sm"
                         onClick={() =>

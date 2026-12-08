@@ -1,5 +1,8 @@
 import type {
   Budget,
+  LedgerState,
+  RecurringBill,
+  RecurringFrequency,
   Roommate,
   RoommateBalance,
   SimplifiedDebt,
@@ -375,4 +378,117 @@ export function transactionsToCsv(
   });
 
   return [header, ...rows].join('\n');
+}
+
+export function getIsoWeekKey(isoDateStr: string): string {
+  const [y, m, d] = isoDateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(
+    ((dt.getTime() - yearStart.getTime()) / 86400000 + 1) / 7
+  );
+  return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function getCurrentPeriodKey(
+  frequency: RecurringFrequency,
+  isoDate = todayIsoDate()
+): string {
+  return frequency === 'weekly' ? getIsoWeekKey(isoDate) : isoDate.slice(0, 7);
+}
+
+export function isRecurringDue(
+  bill: RecurringBill,
+  isoDate = todayIsoDate()
+): boolean {
+  if (!bill.active) return false;
+  const period = getCurrentPeriodKey(bill.frequency, isoDate);
+  if (bill.lastPostedPeriod === period) return false;
+  if (bill.frequency === 'weekly') return true;
+  const day = Number(isoDate.slice(8, 10));
+  return day >= Math.min(28, Math.max(1, bill.dayOfMonth));
+}
+
+export function inferCurrencyCode(currencySymbol: string): string {
+  const match = CURRENCY_OPTIONS.find((c) => c.symbol === currencySymbol);
+  return match?.code ?? 'INR';
+}
+
+export function buildUpiUri(opts: {
+  upiId: string;
+  payeeName: string;
+  amountCents: number;
+  note?: string;
+  currencyCode?: string;
+}): string {
+  const params = new URLSearchParams({
+    pa: opts.upiId.trim(),
+    pn: opts.payeeName.trim() || 'Roommate',
+    am: fromCents(Math.max(0, opts.amountCents)).toFixed(2),
+    cu: opts.currencyCode || 'INR',
+  });
+  if (opts.note?.trim()) {
+    params.set('tn', opts.note.trim().slice(0, 80));
+  }
+  return `upi://pay?${params.toString()}`;
+}
+
+export function buildWhatsAppMonthlySummary(
+  state: LedgerState,
+  monthPrefix: string
+): string {
+  const { currency, householdName } = state.settings;
+  const nameById = new Map(state.roommates.map((r) => [r.id, r.name]));
+  const monthExpenses = state.transactions.filter(
+    (tx) => tx.type === 'expense' && tx.date.startsWith(monthPrefix)
+  );
+  const totalCents = monthExpenses.reduce((s, t) => s + t.amountCents, 0);
+
+  const shareById = new Map<string, number>();
+  const paidById = new Map<string, number>();
+  for (const r of state.roommates) {
+    shareById.set(r.id, 0);
+    paidById.set(r.id, 0);
+  }
+  for (const tx of monthExpenses) {
+    paidById.set(tx.paidById, (paidById.get(tx.paidById) ?? 0) + tx.amountCents);
+    for (const s of tx.splits) {
+      shareById.set(s.roommateId, (shareById.get(s.roommateId) ?? 0) + s.amountCents);
+    }
+  }
+
+  const allBalances = computeRoommateBalances(state.roommates, state.transactions);
+  const debts = simplifyDebts(allBalances);
+
+  const lines: string[] = [
+    `*${householdName} — ${monthPrefix} Summary*`,
+    `Total spent: ${formatMoney(totalCents, currency)} (${monthExpenses.length} expenses)`,
+    '',
+    '*This Month (Paid / Share):*',
+  ];
+
+  for (const r of state.roommates) {
+    const paid = paidById.get(r.id) ?? 0;
+    const share = shareById.get(r.id) ?? 0;
+    if (r.archived && paid === 0 && share === 0) continue;
+    lines.push(
+      `• ${r.name}: Paid ${formatMoney(paid, currency)} | Share ${formatMoney(share, currency)}`
+    );
+  }
+
+  lines.push('');
+  lines.push('*Current Settle Up:*');
+  if (debts.length === 0) {
+    lines.push('All settled up!');
+  } else {
+    for (const d of debts) {
+      lines.push(
+        `• ${nameById.get(d.fromId) ?? 'Roommate'} → ${nameById.get(d.toId) ?? 'Roommate'}: ${formatMoney(d.amountCents, currency)}`
+      );
+    }
+  }
+
+  return lines.join('\n');
 }
