@@ -37,6 +37,7 @@ export interface SaveTransactionPayload {
 export interface ShareInfo {
   householdName: string;
   port: number;
+  publicUrl: string | null;
   lanUrls: string[];
 }
 

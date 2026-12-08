@@ -25,11 +25,19 @@ export function ShareModal({
     api.getShareInfo().then(setShareInfo).catch(() => {});
   }, [state.settings.householdName]);
 
+  const browserOrigin =
+    typeof window !== 'undefined' ? window.location.origin : '';
+  const isLocalhost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1');
+
   const baseOrigin =
+    (!isLocalhost && browserOrigin) ||
     shareInfo?.lanUrls[0] ||
-    (typeof window !== 'undefined'
-      ? window.location.origin
-      : 'http://localhost:3001');
+    shareInfo?.publicUrl ||
+    browserOrigin ||
+    'http://localhost:3001';
 
   function buildLink(memberId?: string) {
     if (!memberId) return `${baseOrigin}/`;

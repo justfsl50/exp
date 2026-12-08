@@ -303,6 +303,8 @@ export function createApp(db: DatabaseSync) {
   app.get('/api/share-info', (req, res) => {
     const state = getLedgerState(db);
     const port = req.socket.localPort || Number(process.env.PORT ?? 3001);
+    const host = req.get('host');
+    const publicUrl = host ? `${req.protocol}://${host}` : null;
     const lanIps: string[] = [];
     const nets = os.networkInterfaces();
     for (const entries of Object.values(nets)) {
@@ -315,6 +317,7 @@ export function createApp(db: DatabaseSync) {
     res.json({
       householdName: state.settings.householdName,
       port,
+      publicUrl,
       lanUrls: lanIps.map((ip) => `http://${ip}:${port}`),
     });
   });

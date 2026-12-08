@@ -86,12 +86,16 @@ export function App() {
       if (status.authenticated) {
         const data = await api.getState();
         setState(data);
-        setActiveMemberId(
-          (curr) =>
-            data.roommates.some((r) => r.id === curr)
-              ? curr
-              : getSelfRoommateId(data.roommates) || ''
-        );
+        setActiveMemberId((curr) => {
+          const validCurr = data.roommates.some((r) => r.id === curr);
+          const nextId = validCurr
+            ? curr
+            : getSelfRoommateId(data.roommates) || '';
+          if (urlMemberId && validCurr) {
+            localStorage.setItem('exp_active_member', nextId);
+          }
+          return nextId;
+        });
       }
     } catch (err) {
       setLoadError((err as Error).message);

@@ -202,6 +202,17 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
     const csv = await res.text();
     assert.ok(csv.includes('Tomato, Chilli Updated'));
     assert.ok(csv.includes('Alex'));
+
+    // 8. Share info returns proxy-aware publicUrl
+    res = await fetch(`${srv.baseUrl}/api/share-info`, {
+      headers: {
+        Cookie: cookieHeader,
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    assert.equal(res.status, 200);
+    const shareInfo = await res.json();
+    assert.ok(shareInfo.publicUrl.startsWith('https://'));
   } finally {
     await srv.close();
   }
