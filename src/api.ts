@@ -16,6 +16,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     ...options,
   });
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      window.dispatchEvent(new CustomEvent('exp:unauthorized'));
+    }
     const err = await res.json().catch(() => ({ error: 'Request failed' }));
     throw new Error(err.error || `HTTP ${res.status}`);
   }
@@ -74,6 +77,7 @@ export interface InvitePreview {
   householdName: string;
   roommateId: string | null;
   roommateName: string | null;
+  mode?: 'join' | 'reset';
   role: 'admin' | 'member';
   expiresAt: string;
 }
@@ -82,8 +86,7 @@ export const api = {
   authStatus: () => request<AuthStatus>('/api/auth/status'),
 
   authSetup: (payload: {
-    username: string;
-    displayName: string;
+    name: string;
     password: string;
   }) =>
     request<{ ok: boolean; user: AuthUser }>('/api/auth/setup', {
@@ -93,19 +96,17 @@ export const api = {
 
   upgradeAdmin: (payload: {
     currentPassword: string;
-    username: string;
-    displayName: string;
-    newPassword?: string;
+    name: string;
   }) =>
     request<{ ok: boolean; user: AuthUser }>('/api/auth/upgrade-admin', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  authLogin: (username: string, password: string) =>
+  authLogin: (name: string, password: string) =>
     request<{ ok: boolean; user?: AuthUser }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ name, password }),
     }),
 
   authLogout: () =>
@@ -128,8 +129,7 @@ export const api = {
 
   acceptInvite: (payload: {
     token: string;
-    username: string;
-    displayName: string;
+    name: string;
     password: string;
   }) =>
     request<{ ok: boolean; user: AuthUser }>('/api/auth/accept-invite', {
@@ -139,10 +139,10 @@ export const api = {
 
   listInvites: () => request<InviteInfo[]>('/api/invites'),
 
-  createInvite: (roommateId: string | null) =>
+  createInvite: (roommateId: string | null, mode: 'join' | 'reset' = 'join') =>
     request<InviteInfo>('/api/invites', {
       method: 'POST',
-      body: JSON.stringify({ roommateId }),
+      body: JSON.stringify({ roommateId, mode }),
     }),
 
   revokeInvite: (id: string) =>
@@ -154,15 +154,15 @@ export const api = {
 
   getShareInfo: () => request<ShareInfo>('/api/share-info'),
 
-  addRoommate: (name: string, upiId?: string) =>
+  addRoommate: (name: string, upiId?: string, password?: string) =>
     request<LedgerState>('/api/roommates', {
       method: 'POST',
-      body: JSON.stringify({ name, upiId }),
+      body: JSON.stringify({ name, upiId, password }),
     }),
 
   updateRoommate: (
     id: string,
-    patch: { name?: string; upiId?: string; archived?: boolean }
+    patch: { name?: string; upiId?: string; password?: string; archived?: boolean }
   ) =>
     request<LedgerState>(`/api/roommates/${id}`, {
       method: 'PATCH',

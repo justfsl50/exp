@@ -577,3 +577,110 @@ test('Session token rejects expired timestamps beyond 30-day TTL', () => {
     db.close();
   }
 });
+
+test('Phone-style Name + Password login, admin-only roommate/budget permissions, and admin password reset', async () => {
+  const srv = await startTestServer();
+  try {
+    // 1. Setup admin with only Name + Password (no separate username required)
+    let res = await fetch(`${srv.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Faisal', password: 'pin1234' }),
+    });
+    assert.equal(res.status, 201);
+    const adminCookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // 2. Admin adds roommate Niraj with an initial login password
+    res = await fetch(`${srv.baseUrl}/api/roommates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ name: 'Niraj', password: 'niraj999' }),
+    });
+    assert.equal(res.status, 201);
+    const state = await res.json();
+    const nirajRm = state.roommates.find((r: { name: string }) => r.name === 'Niraj');
+    assert.ok(nirajRm?.linkedUsername);
+
+    // 3. Niraj unlocks using only Name + Password (case-insensitive name)
+    res = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'niraj', password: 'niraj999' }),
+    });
+    assert.equal(res.status, 200);
+    const nirajCookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // 4. Only admin can add/edit/delete roommates or budgets
+    res = await fetch(`${srv.baseUrl}/api/roommates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: nirajCookie },
+      body: JSON.stringify({ name: 'Stranger' }),
+    });
+    assert.equal(res.status, 403);
+
+    res = await fetch(`${srv.baseUrl}/api/roommates/${nirajRm.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: nirajCookie },
+      body: JSON.stringify({ name: 'Hacked' }),
+    });
+    assert.equal(res.status, 403);
+
+    res = await fetch(`${srv.baseUrl}/api/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: nirajCookie },
+      body: JSON.stringify({ category: '__overall__', limitCents: 5000 }),
+    });
+    assert.equal(res.status, 403);
+
+    // 5. Admin resets Niraj password -> old Niraj session revoked, new password unlocks
+    res = await fetch(`${srv.baseUrl}/api/roommates/${nirajRm.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ name: 'Niraj', password: 'fresh555' }),
+    });
+    assert.equal(res.status, 200);
+
+    res = await fetch(`${srv.baseUrl}/api/state`, {
+      headers: { Cookie: nirajCookie },
+    });
+    assert.equal(res.status, 401);
+
+    res = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Niraj', password: 'fresh555' }),
+    });
+    assert.equal(res.status, 200);
+    const freshNirajCookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // 6. Duplicate display name rejected across profile/roommate updates
+    res = await fetch(`${srv.baseUrl}/api/auth/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: freshNirajCookie },
+      body: JSON.stringify({ displayName: 'Faisal' }),
+    });
+    assert.equal(res.status, 400);
+
+    // 7. Archiving a settled linked roommate revokes their session and blocks login
+    res = await fetch(`${srv.baseUrl}/api/roommates/${nirajRm.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(res.status, 200);
+
+    res = await fetch(`${srv.baseUrl}/api/state`, {
+      headers: { Cookie: freshNirajCookie },
+    });
+    assert.equal(res.status, 401);
+
+    res = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Niraj', password: 'fresh555' }),
+    });
+    assert.equal(res.status, 403);
+  } finally {
+    await srv.close();
+  }
+});

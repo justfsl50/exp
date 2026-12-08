@@ -12,12 +12,14 @@ import type { LedgerState } from '../../shared/types.ts';
 
 interface BudgetsViewProps {
   state: LedgerState;
+  isAdmin: boolean;
   onSaveBudget: (category: string, limitCents: number) => Promise<void>;
   onDeleteBudget: (id: string) => Promise<void>;
 }
 
 export function BudgetsView({
   state,
+  isAdmin,
   onSaveBudget,
   onDeleteBudget,
 }: BudgetsViewProps) {
@@ -131,13 +133,15 @@ export function BudgetsView({
                           {item.percent}%
                         </span>
                       </div>
-                      <button
-                        className="btn btn-ghost btn-sm btn-danger"
-                        onClick={() => onDeleteBudget(item.budget.id)}
-                        title="Delete"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      {isAdmin && (
+                        <button
+                          className="btn btn-ghost btn-sm btn-danger"
+                          onClick={() => onDeleteBudget(item.budget.id)}
+                          title="Delete"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
                     </div>
 
                     <div className="progress-track" style={{ marginBottom: 6 }}>
@@ -181,49 +185,51 @@ export function BudgetsView({
           )}
         </div>
 
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Set Budget</h3>
+        {isAdmin && (
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Set Budget</h3>
+            </div>
+
+            <form
+              onSubmit={handleAdd}
+              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div className="field">
+                <label>Category</label>
+                <select
+                  className="select"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                >
+                  <option value="__overall__">Overall</option>
+                  {ROOMMATE_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
+                <label>Limit ({currency})</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1"
+                  className="input"
+                  placeholder="400.00"
+                  value={limitInput}
+                  onChange={(e) => setLimitInput(e.target.value)}
+                />
+              </div>
+
+              <button type="submit" className="btn btn-primary">
+                <Plus size={14} /> Save
+              </button>
+            </form>
           </div>
-
-          <form
-            onSubmit={handleAdd}
-            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-          >
-            <div className="field">
-              <label>Category</label>
-              <select
-                className="select"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-              >
-                <option value="__overall__">Overall</option>
-                {ROOMMATE_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field">
-              <label>Limit ({currency})</label>
-              <input
-                type="number"
-                step="0.01"
-                min="1"
-                className="input"
-                placeholder="400.00"
-                value={limitInput}
-                onChange={(e) => setLimitInput(e.target.value)}
-              />
-            </div>
-
-            <button type="submit" className="btn btn-primary">
-              <Plus size={14} /> Save
-            </button>
-          </form>
-        </div>
+        )}
       </div>
     </div>
   );

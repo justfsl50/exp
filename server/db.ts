@@ -99,6 +99,9 @@ function ensureMigrations(db: DatabaseSync): void {
   if (!rmCols.some((c) => c.name === 'archived')) {
     db.exec('ALTER TABLE roommates ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
   }
+  if (!rmCols.some((c) => c.name === 'email')) {
+    db.exec("ALTER TABLE roommates ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+  }
 
   const cols = db.prepare('PRAGMA table_info(transactions)').all() as Array<{
     name: string;
@@ -129,7 +132,9 @@ function ensureMigrations(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
       display_name TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
+      password_hash TEXT NOT NULL DEFAULT '',
+      email TEXT,
+      google_sub TEXT,
       role TEXT NOT NULL DEFAULT 'member',
       roommate_id TEXT UNIQUE,
       created_at TEXT NOT NULL
@@ -147,6 +152,7 @@ function ensureMigrations(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       token TEXT NOT NULL UNIQUE,
       roommate_id TEXT,
+      mode TEXT NOT NULL DEFAULT 'join',
       role TEXT NOT NULL DEFAULT 'member',
       created_by_user_id TEXT,
       expires_at TEXT NOT NULL,
@@ -184,6 +190,30 @@ function ensureMigrations(db: DatabaseSync): void {
       details_json TEXT,
       created_at TEXT NOT NULL
     );
+  `);
+
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{
+    name: string;
+  }>;
+  if (!userCols.some((c) => c.name === 'email')) {
+    db.exec('ALTER TABLE users ADD COLUMN email TEXT');
+  }
+  if (!userCols.some((c) => c.name === 'google_sub')) {
+    db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT');
+  }
+
+  const inviteCols = db.prepare('PRAGMA table_info(invites)').all() as Array<{
+    name: string;
+  }>;
+  if (!inviteCols.some((c) => c.name === 'mode')) {
+    db.exec("ALTER TABLE invites ADD COLUMN mode TEXT NOT NULL DEFAULT 'join'");
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+      ON users(email) WHERE email IS NOT NULL AND email != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub_unique
+      ON users(google_sub) WHERE google_sub IS NOT NULL AND google_sub != '';
   `);
 }
 
@@ -238,7 +268,13 @@ function isoDateMonthsAgo(monthsAgo: number, day = 12): string {
   return `${y}-${m}-${d}`;
 }
 
+const activeTxDbs = new WeakSet<DatabaseSync>();
+
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  if (activeTxDbs.has(db)) {
+    return fn();
+  }
+  activeTxDbs.add(db);
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = fn();
@@ -251,6 +287,8 @@ export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
       // Ignore rollback error if transaction was already closed
     }
     throw err;
+  } finally {
+    activeTxDbs.delete(db);
   }
 }
 
@@ -748,13 +786,21 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPasswordHash(password: string, stored: string | null | undefined): boolean {
-  if (!stored) return false;
-  const [salt, hashHex] = stored.split(':');
-  if (!salt || !hashHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(hashHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  if (!stored || !password) return false;
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hashHex] = parts;
+  if (!salt || !hashHex || !/^[0-9a-fA-F]+$/.test(hashHex) || hashHex.length % 2 !== 0) {
+    return false;
+  }
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(hashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 export function hasAppPassword(db: DatabaseSync): boolean {
@@ -823,6 +869,34 @@ export function getUserByUsername(
   return { ...mapUserRow(row), passwordHash: row.password_hash };
 }
 
+export function findUserForLogin(
+  db: DatabaseSync,
+  identifier: string
+): (AuthUser & { passwordHash: string }) | null {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean) return null;
+  const row = db
+    .prepare(
+      `SELECT id, username, display_name, password_hash, role, roommate_id
+       FROM users
+       WHERE LOWER(username) = ? OR LOWER(TRIM(display_name)) = ?
+       ORDER BY CASE WHEN LOWER(username) = ? THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .get(clean, clean, clean) as
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        password_hash: string;
+        role: string;
+        roommate_id: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  return { ...mapUserRow(row), passwordHash: row.password_hash };
+}
+
 export function getUserById(db: DatabaseSync, userId: string): AuthUser | null {
   const row = db
     .prepare(
@@ -871,9 +945,10 @@ export function verifyUserSession(
   const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.display_name, u.role, u.roommate_id, s.expires_at
+      `SELECT u.id, u.username, u.display_name, u.role, u.roommate_id, s.expires_at, r.archived AS rm_archived
        FROM sessions s
        JOIN users u ON u.id = s.user_id
+       LEFT JOIN roommates r ON r.id = u.roommate_id
        WHERE s.token_hash = ?`
     )
     .get(tokenHash) as
@@ -884,10 +959,11 @@ export function verifyUserSession(
         role: string;
         roommate_id: string | null;
         expires_at: string;
+        rm_archived: number | null;
       }
     | undefined;
   if (!row) return null;
-  if (Date.parse(row.expires_at) <= Date.now()) {
+  if (Date.parse(row.expires_at) <= Date.now() || row.rm_archived === 1) {
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     return null;
   }
@@ -910,27 +986,65 @@ export function deleteUserSessionsForUser(
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
 }
 
+export function deriveUsernameFromName(
+  db: DatabaseSync,
+  name: string,
+  excludeUserId?: string
+): string {
+  let base = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '')
+    .replace(/^[^a-z0-9]+/, '');
+  if (base.length < 2) base = `user_${crypto.randomBytes(2).toString('hex')}`;
+  base = base.slice(0, 24);
+  let candidate = base;
+  let count = 1;
+  while (true) {
+    const existing = db
+      .prepare('SELECT id FROM users WHERE username = ?')
+      .get(candidate) as { id: string } | undefined;
+    if (!existing || existing.id === excludeUserId) {
+      return candidate;
+    }
+    count += 1;
+    candidate = `${base.slice(0, 24)}_${count}`;
+  }
+}
+
 export function createAdminAndLinkSelf(
   db: DatabaseSync,
-  opts: { username: string; displayName: string; password: string }
-): AuthUser {
-  const normUser = normalizeUsername(opts.username);
-  if (!isValidUsername(normUser)) {
-    throw new Error(
-      'Username must be 2–32 chars (letters, numbers, ., _, -).'
-    );
+  opts: {
+    username?: string;
+    displayName: string;
+    password: string;
   }
+): AuthUser {
   const cleanName = opts.displayName.trim().slice(0, 60);
   if (!cleanName) {
-    throw new Error('Display name is required.');
+    throw new Error('Name is required.');
+  }
+  const explicitUser = opts.username ? normalizeUsername(opts.username) : '';
+  if (explicitUser && !isValidUsername(explicitUser)) {
+    throw new Error('Enter a valid name (at least 2 letters or numbers).');
+  }
+  if (!opts.password) {
+    throw new Error('Password is required.');
   }
 
   return withTransaction(db, () => {
+    const normUser = explicitUser || deriveUsernameFromName(db, cleanName);
     const existing = db
       .prepare('SELECT id FROM users WHERE username = ?')
       .get(normUser);
     if (existing) {
-      throw new Error('Username is already taken.');
+      throw new Error('Name/username is already taken.');
+    }
+    const dupName = db
+      .prepare('SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ?')
+      .get(cleanName.toLowerCase());
+    if (dupName) {
+      throw new Error('Another roommate account already uses that name.');
     }
 
     let selfRm = db
@@ -951,17 +1065,10 @@ export function createAdminAndLinkSelf(
     }
 
     const userId = createId('usr');
+    const pwHash = hashPassword(opts.password);
     db.prepare(
       'INSERT INTO users (id, username, display_name, password_hash, role, roommate_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(
-      userId,
-      normUser,
-      cleanName,
-      hashPassword(opts.password),
-      'admin',
-      selfRm.id,
-      now
-    );
+    ).run(userId, normUser, cleanName, pwHash, 'admin', selfRm.id, now);
 
     setSetting(db, 'passwordHash', hashPassword(opts.password));
 
@@ -988,6 +1095,7 @@ export function listInvites(db: DatabaseSync): InviteInfo[] {
     token: string;
     roommate_id: string | null;
     roommate_name: string | null;
+    mode: string | null;
     role: string;
     expires_at: string;
     used_at: string | null;
@@ -998,6 +1106,7 @@ export function listInvites(db: DatabaseSync): InviteInfo[] {
     token: r.token,
     roommateId: r.roommate_id,
     roommateName: r.roommate_name,
+    mode: r.mode === 'reset' ? 'reset' : 'join',
     role: r.role === 'admin' ? 'admin' : 'member',
     expiresAt: r.expires_at,
     usedAt: r.used_at,
@@ -1007,35 +1116,57 @@ export function listInvites(db: DatabaseSync): InviteInfo[] {
 
 export function createInvite(
   db: DatabaseSync,
-  opts: { roommateId: string | null; createdByUserId: string; ttlDays?: number }
+  opts: {
+    roommateId: string | null;
+    createdByUserId: string;
+    ttlDays?: number;
+    mode?: 'join' | 'reset';
+  }
 ): InviteInfo {
   const token = crypto.randomBytes(12).toString('hex');
   const id = createId('inv');
   const now = new Date();
+  const mode: 'join' | 'reset' = opts.mode === 'reset' ? 'reset' : 'join';
   const expiresAt = new Date(
     now.getTime() + (opts.ttlDays ?? 7) * 24 * 60 * 60 * 1000
   ).toISOString();
   let roommateName: string | null = null;
+  let inviteRole: 'admin' | 'member' = 'member';
+
+  if (mode === 'reset' && !opts.roommateId) {
+    throw new Error('Select a roommate profile to issue a reset link.');
+  }
+
   if (opts.roommateId) {
     const rm = db
       .prepare('SELECT id, name FROM roommates WHERE id = ?')
       .get(opts.roommateId) as { id: string; name: string } | undefined;
     if (!rm) throw new Error('Roommate not found.');
     const alreadyLinked = db
-      .prepare('SELECT id FROM users WHERE roommate_id = ?')
-      .get(opts.roommateId);
-    if (alreadyLinked) {
-      throw new Error('This roommate already has an account.');
+      .prepare('SELECT id, role FROM users WHERE roommate_id = ?')
+      .get(opts.roommateId) as { id: string; role: string } | undefined;
+
+    if (mode === 'join' && alreadyLinked) {
+      throw new Error(
+        'This roommate already has an account. Use a Reset Access link instead.'
+      );
+    }
+    if (mode === 'reset') {
+      if (!alreadyLinked) {
+        throw new Error('This roommate does not have an account yet.');
+      }
+      inviteRole = alreadyLinked.role === 'admin' ? 'admin' : 'member';
     }
     roommateName = rm.name;
   }
   db.prepare(
-    'INSERT INTO invites (id, token, roommate_id, role, created_by_user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO invites (id, token, roommate_id, mode, role, created_by_user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).run(
     id,
     token,
     opts.roommateId,
-    'member',
+    mode,
+    inviteRole,
     opts.createdByUserId,
     expiresAt,
     now.toISOString()
@@ -1045,7 +1176,8 @@ export function createInvite(
     token,
     roommateId: opts.roommateId,
     roommateName,
-    role: 'member',
+    mode,
+    role: inviteRole,
     expiresAt,
     usedAt: null,
     createdAt: now.toISOString(),
@@ -1069,6 +1201,7 @@ export function getValidInviteByToken(
         token: string;
         roommate_id: string | null;
         roommate_name: string | null;
+        mode: string | null;
         role: string;
         expires_at: string;
         used_at: string | null;
@@ -1083,6 +1216,7 @@ export function getValidInviteByToken(
     token: row.token,
     roommateId: row.roommate_id,
     roommateName: row.roommate_name,
+    mode: row.mode === 'reset' ? 'reset' : 'join',
     role: row.role === 'admin' ? 'admin' : 'member',
     expiresAt: row.expires_at,
     usedAt: row.used_at,
@@ -1094,20 +1228,21 @@ export function acceptInviteAndCreateUser(
   db: DatabaseSync,
   opts: {
     token: string;
-    username: string;
+    username?: string;
     displayName: string;
     password: string;
   }
 ): AuthUser {
-  const normUser = normalizeUsername(opts.username);
-  if (!isValidUsername(normUser)) {
-    throw new Error(
-      'Username must be 2–32 chars (letters, numbers, ., _, -).'
-    );
-  }
   const cleanName = opts.displayName.trim().slice(0, 60);
   if (!cleanName) {
-    throw new Error('Display name is required.');
+    throw new Error('Name is required.');
+  }
+  const explicitUser = opts.username ? normalizeUsername(opts.username) : '';
+  if (explicitUser && !isValidUsername(explicitUser)) {
+    throw new Error('Enter a valid name or username (at least 2 chars).');
+  }
+  if (!opts.password) {
+    throw new Error('Password is required.');
   }
 
   return withTransaction(db, () => {
@@ -1115,14 +1250,67 @@ export function acceptInviteAndCreateUser(
     if (!invite) {
       throw new Error('Invite link is invalid or expired.');
     }
+
+    const now = new Date().toISOString();
+    const pwHash = hashPassword(opts.password);
+
+    if (invite.mode === 'reset') {
+      if (!invite.roommateId) {
+        throw new Error('Reset link has no target roommate.');
+      }
+      const existingLinked = db
+        .prepare('SELECT id, username FROM users WHERE roommate_id = ?')
+        .get(invite.roommateId) as { id: string; username: string } | undefined;
+      if (!existingLinked) {
+        throw new Error('Target roommate account no longer exists.');
+      }
+      const nextUsername =
+        explicitUser || existingLinked.username || deriveUsernameFromName(db, cleanName, existingLinked.id);
+      const conflictUser = db
+        .prepare('SELECT id FROM users WHERE username = ? AND id != ?')
+        .get(nextUsername, existingLinked.id);
+      if (conflictUser) {
+        throw new Error('Name/username is already taken.');
+      }
+      const dupDisplay = db
+        .prepare(
+          'SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ? AND id != ?'
+        )
+        .get(cleanName.toLowerCase(), existingLinked.id);
+      if (dupDisplay) {
+        throw new Error('Another roommate account already uses that name.');
+      }
+
+      db.prepare(
+        'UPDATE users SET username = ?, display_name = ?, password_hash = ? WHERE id = ?'
+      ).run(nextUsername, cleanName, pwHash, existingLinked.id);
+      db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(
+        cleanName,
+        invite.roommateId
+      );
+
+      deleteUserSessionsForUser(db, existingLinked.id);
+      db.prepare(
+        'UPDATE invites SET used_at = ?, used_by_user_id = ? WHERE id = ?'
+      ).run(now, existingLinked.id, invite.id);
+
+      return getUserById(db, existingLinked.id)!;
+    }
+
+    const normUser = explicitUser || deriveUsernameFromName(db, cleanName);
     const existing = db
       .prepare('SELECT id FROM users WHERE username = ?')
       .get(normUser);
     if (existing) {
-      throw new Error('Username is already taken.');
+      throw new Error('Name/username is already taken.');
+    }
+    const dupName = db
+      .prepare('SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ?')
+      .get(cleanName.toLowerCase());
+    if (dupName) {
+      throw new Error('Another roommate account already uses that name.');
     }
 
-    const now = new Date().toISOString();
     let roommateId = invite.roommateId;
     if (roommateId) {
       const alreadyLinked = db
@@ -1154,7 +1342,7 @@ export function acceptInviteAndCreateUser(
       userId,
       normUser,
       cleanName,
-      hashPassword(opts.password),
+      pwHash,
       invite.role,
       roommateId,
       now
@@ -1171,6 +1359,65 @@ export function acceptInviteAndCreateUser(
       role: invite.role,
       roommateId,
     };
+  });
+}
+
+export function upsertUserForRoommate(
+  db: DatabaseSync,
+  opts: {
+    roommateId: string;
+    name: string;
+    password?: string;
+  }
+): void {
+  const cleanName = opts.name.trim().slice(0, 60);
+  if (!cleanName) return;
+
+  withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT id FROM users WHERE roommate_id = ?')
+      .get(opts.roommateId) as { id: string } | undefined;
+
+    if (existing) {
+      const dupName = db
+        .prepare('SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ? AND id != ?')
+        .get(cleanName.toLowerCase(), existing.id);
+      if (dupName) {
+        throw new Error('Another roommate account already uses that name.');
+      }
+      db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(
+        cleanName,
+        existing.id
+      );
+      if (opts.password) {
+        updateUserPassword(db, existing.id, opts.password);
+      }
+      return;
+    }
+
+    if (!opts.password) return;
+
+    const existingNameConflict = db
+      .prepare('SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ?')
+      .get(cleanName.toLowerCase());
+    if (existingNameConflict) {
+      throw new Error('Another roommate account already uses that name.');
+    }
+
+    const userId = createId('usr');
+    const username = deriveUsernameFromName(db, cleanName);
+    const now = new Date().toISOString();
+    db.prepare(
+      'INSERT INTO users (id, username, display_name, password_hash, role, roommate_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      userId,
+      username,
+      cleanName,
+      hashPassword(opts.password),
+      'member',
+      opts.roommateId,
+      now
+    );
   });
 }
 

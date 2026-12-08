@@ -27,6 +27,7 @@ export interface InviteInfo {
   token: string;
   roommateId: string | null;
   roommateName: string | null;
+  mode?: 'join' | 'reset';
   role: UserRole;
   expiresAt: string;
   usedAt: string | null;

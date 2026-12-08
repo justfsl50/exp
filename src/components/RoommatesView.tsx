@@ -25,10 +25,10 @@ interface RoommatesViewProps {
   state: LedgerState;
   activeMemberId: string;
   isAdmin: boolean;
-  onAddRoommate?: (name: string, upiId?: string) => Promise<void>;
+  onAddRoommate?: (name: string, upiId?: string, password?: string) => Promise<void>;
   onUpdateRoommate?: (
     id: string,
-    patch: { name?: string; upiId?: string; archived?: boolean }
+    patch: { name?: string; upiId?: string; password?: string; archived?: boolean }
   ) => Promise<void>;
   onDeleteRoommate?: (id: string) => Promise<void>;
   onSettleUp: (fromId: string, toId: string, amountCents: number) => void;
@@ -52,9 +52,11 @@ export function RoommatesView({
   onOpenShare,
 }: RoommatesViewProps) {
   const [newName, setNewName] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [newUpi, setNewUpi] = useState('');
   const [editingRmId, setEditingRmId] = useState('');
   const [editName, setEditName] = useState('');
+  const [editPassword, setEditPassword] = useState('');
   const [editUpi, setEditUpi] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
@@ -71,9 +73,18 @@ export function RoommatesView({
     if (!onAddRoommate) return;
     setError('');
     if (!newName.trim()) return;
+    if (newPassword && newPassword.length < 4) {
+      setError('Password must be at least 4 characters (or leave blank).');
+      return;
+    }
     try {
-      await onAddRoommate(newName.trim(), newUpi.trim() || undefined);
+      await onAddRoommate(
+        newName.trim(),
+        newUpi.trim() || undefined,
+        newPassword || undefined
+      );
       setNewName('');
+      setNewPassword('');
       setNewUpi('');
     } catch (err) {
       setError((err as Error).message);
@@ -83,12 +94,18 @@ export function RoommatesView({
   async function handleSaveEdit(id: string) {
     if (!onUpdateRoommate) return;
     setError('');
+    if (editPassword && editPassword.length < 4) {
+      setError('Password must be at least 4 characters (or leave blank).');
+      return;
+    }
     try {
       await onUpdateRoommate(id, {
         name: editName.trim(),
         upiId: editUpi.trim(),
+        ...(editPassword ? { password: editPassword } : {}),
       });
       setEditingRmId('');
+      setEditPassword('');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -191,6 +208,14 @@ export function RoommatesView({
                           placeholder="Name"
                         />
                         <input
+                          type="password"
+                          className="input"
+                          style={{ maxWidth: 180, padding: '4px 8px' }}
+                          value={editPassword}
+                          onChange={(e) => setEditPassword(e.target.value)}
+                          placeholder="New password (optional)"
+                        />
+                        <input
                           className="input"
                           style={{ maxWidth: 170, padding: '4px 8px' }}
                           value={editUpi}
@@ -221,7 +246,7 @@ export function RoommatesView({
                             <span className="pill">Admin</span>
                           )}
                           {rm.linkedUsername && (
-                            <span className="pill">@{rm.linkedUsername}</span>
+                            <span className="pill">Login active</span>
                           )}
                           {rm.archived && <span className="pill">Archived</span>}
                         </div>
@@ -248,20 +273,21 @@ export function RoommatesView({
                           ? 'Settled'
                           : formatMoney(b.netCents, currency, true)}
                       </span>
-                      {onUpdateRoommate && (
+                      {isAdmin && onUpdateRoommate && (
                         <button
                           className="btn btn-ghost btn-sm"
-                          title="Edit name / UPI ID"
+                          title="Edit roommate / password"
                           onClick={() => {
                             setEditingRmId(rm.id);
                             setEditName(rm.name);
+                            setEditPassword('');
                             setEditUpi(rm.upiId ?? '');
                           }}
                         >
                           <Pencil size={13} />
                         </button>
                       )}
-                      {!rm.isSelf && onUpdateRoommate && (
+                      {!rm.isSelf && isAdmin && onUpdateRoommate && (
                         <button
                           className="btn btn-ghost btn-sm"
                           title={rm.archived ? 'Unarchive' : 'Archive'}
@@ -290,7 +316,7 @@ export function RoommatesView({
             })}
           </div>
 
-          {onAddRoommate && (
+          {isAdmin && onAddRoommate ? (
             <form
               onSubmit={handleAdd}
               style={{
@@ -302,10 +328,18 @@ export function RoommatesView({
             >
               <input
                 className="input"
-                style={{ flex: 1, minWidth: 140 }}
-                placeholder="Add roommate..."
+                style={{ flex: 1, minWidth: 130 }}
+                placeholder="Roommate name..."
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
+              />
+              <input
+                type="password"
+                className="input"
+                style={{ flex: 1, minWidth: 160 }}
+                placeholder="Login password (optional)"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
               />
               <input
                 className="input"
@@ -318,6 +352,10 @@ export function RoommatesView({
                 <UserPlus size={14} /> Add
               </button>
             </form>
+          ) : (
+            <div className="muted" style={{ fontSize: 12, marginTop: 12 }}>
+              Only admin can add or edit roommates.
+            </div>
           )}
         </div>
 

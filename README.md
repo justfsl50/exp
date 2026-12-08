@@ -66,6 +66,12 @@ server {
 }
 ```
 
+## Roommate Access (Screen Lock: Name & Password)
+
+- **Admin Setup**: First person sets their **Name** + **Password**.
+- **Adding Roommates (Admin Only)**: Open **Roommates**, enter the roommate's **Name** and a **Password** (or share a 1-time invite link from **Share**).
+- **Unlocking**: Roommates enter their **Name** + **Password** (remembers their name on their own device, just like a phone lock screen). Only the **Admin** can add/edit/remove roommates, change budgets, export/reset house data, or reset roommate passwords.
+
 ## Security & Database Notes
 
 - **Password & Sessions**: House password is salted and hashed with `scrypt`. Sessions use `HttpOnly`, `SameSite=Lax` HMAC-SHA256 cookies (30-day TTL) with `Secure` enabled automatically behind HTTPS reverse proxies (`trust proxy` + `X-Forwarded-Proto: https`). Changing the house password invalidates all existing sessions immediately.

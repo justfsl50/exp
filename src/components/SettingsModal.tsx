@@ -131,7 +131,7 @@ export function SettingsModal({
 
         <div className="field">
           <label>
-            Your Profile {user ? `(@${user.username} • ${user.role})` : ''}
+            Your Profile {user ? `(${user.role === 'admin' ? 'Admin' : 'Member'})` : ''}
           </label>
           <div className="form-grid">
             <input
@@ -222,13 +222,15 @@ export function SettingsModal({
               type="password"
               className="input"
               placeholder="Current password"
+              autoComplete="current-password"
               value={currentPw}
               onChange={(e) => setCurrentPw(e.target.value)}
             />
             <input
               type="password"
               className="input"
-              placeholder="New password"
+              placeholder="New password (min 4 chars)"
+              autoComplete="new-password"
               value={newPw}
               onChange={(e) => setNewPw(e.target.value)}
             />

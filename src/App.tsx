@@ -61,17 +61,34 @@ function readInviteToken(): string | null {
   return token ? token.trim() : null;
 }
 
+function readSavedName(): string {
+  try {
+    return window.localStorage.getItem('exp_last_name') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveLastName(name: string): void {
+  try {
+    if (name.trim()) {
+      window.localStorage.setItem('exp_last_name', name.trim());
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function App() {
   const [inviteToken, setInviteToken] = useState<string | null>(readInviteToken);
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [inviteError, setInviteError] = useState('');
 
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [usernameInput, setUsernameInput] = useState('');
-  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [nameInput, setNameInput] = useState(readSavedName);
   const [pwInput, setPwInput] = useState('');
-  const [newPwInput, setNewPwInput] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [state, setState] = useState<LedgerState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -103,9 +120,13 @@ export function App() {
       const status = await api.authStatus();
       setAuth(status);
       if (status.hasLegacyPassword && status.selfName) {
-        setDisplayNameInput((prev) => prev || status.selfName || '');
+        setNameInput((prev) => prev || status.selfName || '');
       }
       if (status.authenticated) {
+        if (status.user?.displayName) {
+          saveLastName(status.user.displayName);
+          setNameInput(status.user.displayName);
+        }
         const data = await api.getState();
         setState(data);
       }
@@ -127,11 +148,22 @@ export function App() {
       .then((preview) => {
         setInvitePreview(preview);
         if (preview.roommateName) {
-          setDisplayNameInput((prev) => prev || preview.roommateName || '');
+          setNameInput(preview.roommateName);
         }
       })
       .catch((err) => setInviteError((err as Error).message));
   }, [inviteToken]);
+
+  useEffect(() => {
+    function onUnauthorized() {
+      setState(null);
+      setAuth((prev) => (prev ? { ...prev, authenticated: false, user: null } : prev));
+      setAuthError('Your session expired or was reset. Please sign in again.');
+      api.authStatus().then(setAuth).catch(() => {});
+    }
+    window.addEventListener('exp:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('exp:unauthorized', onUnauthorized);
+  }, []);
 
   useEffect(() => {
     if (!auth?.authenticated) return;
@@ -194,39 +226,59 @@ export function App() {
 
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (authSubmitting) return;
     setAuthError('');
+
+    const isInvite = Boolean(inviteToken && invitePreview?.valid);
+    const isUpgrade = !isInvite && !auth?.hasUsers && auth?.hasLegacyPassword;
+    const isFreshSetup =
+      !isInvite && !auth?.hasUsers && !auth?.hasLegacyPassword;
+
+    const cleanName = nameInput.trim();
+    if (!cleanName) {
+      setAuthError('Enter your name.');
+      return;
+    }
+    if (pwInput.length < (isUpgrade ? 1 : 4)) {
+      setAuthError(
+        isUpgrade
+          ? 'Enter your house password.'
+          : 'Password must be at least 4 characters.'
+      );
+      return;
+    }
+
+    setAuthSubmitting(true);
     try {
-      if (inviteToken && invitePreview?.valid) {
+      if (isInvite && inviteToken) {
         await api.acceptInvite({
           token: inviteToken,
-          username: usernameInput,
-          displayName: displayNameInput,
+          name: cleanName,
           password: pwInput,
         });
         window.history.replaceState({}, '', '/');
         setInviteToken(null);
         setInvitePreview(null);
-      } else if (!auth?.hasUsers && auth?.hasLegacyPassword) {
+      } else if (isUpgrade) {
         await api.upgradeAdmin({
           currentPassword: pwInput,
-          username: usernameInput,
-          displayName: displayNameInput || auth.selfName || 'Admin',
-          newPassword: newPwInput || undefined,
+          name: cleanName,
         });
-      } else if (!auth?.hasUsers && !auth?.hasLegacyPassword) {
+      } else if (isFreshSetup) {
         await api.authSetup({
-          username: usernameInput || 'admin',
-          displayName: displayNameInput || 'You',
+          name: cleanName,
           password: pwInput,
         });
       } else {
-        await api.authLogin(usernameInput, pwInput);
+        await api.authLogin(cleanName, pwInput);
       }
+      saveLastName(cleanName);
       setPwInput('');
-      setNewPwInput('');
       await loadApp();
     } catch (err) {
       setAuthError((err as Error).message);
+    } finally {
+      setAuthSubmitting(false);
     }
   }
 
@@ -318,90 +370,102 @@ export function App() {
       <div className="modal-backdrop">
         <form
           className="modal"
-          style={{ maxWidth: 400 }}
+          style={{
+            maxWidth: 350,
+            padding: 26,
+            gap: 14,
+            textAlign: 'center',
+          }}
           onSubmit={handleAuthSubmit}
         >
-          <div className="modal-header">
-            <h2 style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-              <span
-                className="brand-mark"
-                style={{ width: 26, height: 26, fontSize: 13 }}
-              >
-                E
-              </span>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <div
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: '50%',
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--border-hairline)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Lock size={20} />
+            </div>
+            <h2 style={{ margin: 0, fontSize: 19 }}>
               {auth?.householdName || 'exp'}
             </h2>
-            <Lock size={16} className="muted" />
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              {isInvite
+                ? invitePreview
+                  ? invitePreview.mode === 'reset'
+                    ? `Reset password for ${invitePreview.roommateName ?? 'your account'}`
+                    : `Join ${invitePreview.householdName}${invitePreview.roommateName ? ` as ${invitePreview.roommateName}` : ''}`
+                  : 'Checking invite link...'
+                : isUpgrade
+                  ? 'Enter your name & house password'
+                  : isFreshSetup
+                    ? 'Set admin name & password'
+                    : 'Enter name & password to unlock'}
+            </p>
           </div>
 
-          <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            {isInvite
-              ? invitePreview
-                ? `Join ${invitePreview.householdName}${invitePreview.roommateName ? ` as ${invitePreview.roommateName}` : ''}.`
-                : 'Checking invite link...'
-              : isUpgrade
-                ? 'Upgrade your house to individual accounts. Verify your current house password and pick a username.'
-                : isFreshSetup
-                  ? 'Create the household admin account.'
-                  : 'Sign in with your account.'}
-          </p>
-
           {(authError || inviteError) && (
-            <div className="error-box">{authError || inviteError}</div>
-          )}
-
-          {(isInvite || isUpgrade || isFreshSetup) && (
-            <input
-              className="input"
-              placeholder="Display Name (e.g. Faisal)"
-              value={displayNameInput}
-              onChange={(e) => setDisplayNameInput(e.target.value)}
-            />
+            <div className="error-box" style={{ textAlign: 'left' }}>
+              {authError || inviteError}
+            </div>
           )}
 
           <input
             className="input"
-            placeholder="Username (e.g. faisal)"
+            placeholder="Your Name (e.g. Faisal)"
             autoComplete="username"
-            value={usernameInput}
-            onChange={(e) => setUsernameInput(e.target.value)}
-            autoFocus={!isInvite}
+            value={nameInput}
+            onChange={(e) => setNameInput(e.target.value)}
+            autoFocus={!nameInput.trim() && !isInvite}
           />
 
           <input
             type="password"
             className="input"
             placeholder={
-              isUpgrade ? 'Current house password' : 'Password (min 4 chars)'
+              isUpgrade
+                ? 'House password'
+                : isInvite && invitePreview?.mode === 'reset'
+                  ? 'New password (min 4 chars)'
+                  : 'Password / PIN (min 4 chars)'
             }
-            autoComplete={isUpgrade || !auth?.hasUsers ? 'new-password' : 'current-password'}
+            autoComplete={
+              isInvite || isFreshSetup ? 'new-password' : 'current-password'
+            }
             value={pwInput}
             onChange={(e) => setPwInput(e.target.value)}
+            autoFocus={Boolean(nameInput.trim()) && !isInvite}
           />
-
-          {isUpgrade && (
-            <input
-              type="password"
-              className="input"
-              placeholder="New personal password (optional — leave blank to keep)"
-              autoComplete="new-password"
-              value={newPwInput}
-              onChange={(e) => setNewPwInput(e.target.value)}
-            />
-          )}
 
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={isInvite && !invitePreview?.valid}
+            style={{ width: '100%', justifyContent: 'center', padding: '10px 14px' }}
+            disabled={authSubmitting || (isInvite && !invitePreview?.valid)}
           >
-            {isInvite
-              ? 'Join & Enter'
-              : isUpgrade
-                ? 'Upgrade & Sign In'
+            {authSubmitting
+              ? 'Unlocking...'
+              : isInvite
+                ? invitePreview?.mode === 'reset'
+                  ? 'Save & Unlock'
+                  : 'Join & Unlock'
                 : isFreshSetup
-                  ? 'Create Admin & Enter'
-                  : 'Sign In'}
+                  ? 'Create Lock & Enter'
+                  : 'Unlock'}
           </button>
 
           {isInvite && inviteError && (
@@ -414,7 +478,7 @@ export function App() {
                 setInviteError('');
               }}
             >
-              Back to Sign In
+              Back to Lock Screen
             </button>
           )}
         </form>
@@ -486,10 +550,10 @@ export function App() {
           <button
             className="nav-btn"
             onClick={handleLogout}
-            title="Sign out"
+            title="Lock screen"
           >
             <Lock size={16} />
-            <span>Sign Out</span>
+            <span>Lock</span>
           </button>
         </div>
       </aside>
@@ -506,7 +570,7 @@ export function App() {
               className="active-user-pill"
               title={
                 auth.user
-                  ? `Signed in as @${auth.user.username} (${auth.user.role})`
+                  ? `${auth.user.displayName} (${auth.user.role})`
                   : 'Signed in'
               }
             >
@@ -559,6 +623,44 @@ export function App() {
         </header>
 
         <main className="content">
+          {inviteToken && (
+            <div
+              className="card"
+              style={{
+                marginBottom: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 13 }}>
+                You opened an invite link while unlocked as{' '}
+                <strong>{auth.user?.displayName}</strong>. Lock first to use this invite.
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={handleLogout}
+                >
+                  Lock & Use Invite
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    window.history.replaceState({}, '', '/');
+                    setInviteToken(null);
+                    setInvitePreview(null);
+                    setInviteError('');
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {tab === 'overview' && (
             <OverviewView
               state={state}
@@ -615,18 +717,30 @@ export function App() {
               state={state}
               activeMemberId={activeMemberId}
               isAdmin={isAdmin}
-              onAddRoommate={async (name, upiId) => {
-                setState(await api.addRoommate(name, upiId));
-                showToast('Added');
-              }}
-              onUpdateRoommate={async (id, patch) => {
-                setState(await api.updateRoommate(id, patch));
-                showToast('Updated');
-              }}
-              onDeleteRoommate={async (id) => {
-                setState(await api.deleteRoommate(id));
-                showToast('Removed');
-              }}
+              onAddRoommate={
+                isAdmin
+                  ? async (name, upiId, password) => {
+                      setState(await api.addRoommate(name, upiId, password));
+                      showToast('Added');
+                    }
+                  : undefined
+              }
+              onUpdateRoommate={
+                isAdmin
+                  ? async (id, patch) => {
+                      setState(await api.updateRoommate(id, patch));
+                      showToast('Updated');
+                    }
+                  : undefined
+              }
+              onDeleteRoommate={
+                isAdmin
+                  ? async (id) => {
+                      setState(await api.deleteRoommate(id));
+                      showToast('Removed');
+                    }
+                  : undefined
+              }
               onSettleUp={openQuickSettle}
               onPayUpi={(from, to, amountCents) =>
                 setUpiTarget({ from, to, amountCents })
@@ -645,6 +759,7 @@ export function App() {
           {tab === 'budgets' && (
             <BudgetsView
               state={state}
+              isAdmin={isAdmin}
               onSaveBudget={async (category, limitCents) => {
                 setState(await api.saveBudget(category, limitCents));
                 showToast('Saved');

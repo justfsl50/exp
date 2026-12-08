@@ -12,10 +12,11 @@ import {
   createSessionToken,
   createUserSession,
   deleteUserSession,
+  deleteUserSessionsForUser,
+  findUserForLogin,
   getLedgerState,
   getSelfRoommateIdFromDb,
   getUserById,
-  getUserByUsername,
   getValidInviteByToken,
   hasAppPassword,
   hasUsers,
@@ -28,6 +29,7 @@ import {
   setAppPassword,
   updateSettingsInDb,
   updateUserPassword,
+  upsertUserForRoommate,
   verifyAppPassword,
   verifyPasswordHash,
   verifySessionToken,
@@ -302,8 +304,10 @@ export function createApp(
       });
       return;
     }
-    const username = String(req.body?.username ?? 'admin');
-    const displayName = String(req.body?.displayName ?? 'You');
+    const displayName = String(
+      req.body?.name ?? req.body?.displayName ?? req.body?.username ?? 'You'
+    );
+    const username = req.body?.username ? String(req.body.username) : '';
     try {
       const user = createAdminAndLinkSelf(db, {
         username,
@@ -316,7 +320,7 @@ export function createApp(
         action: 'user_joined',
         entityType: 'user',
         entityId: user.id,
-        summary: `${user.displayName} created the household admin account`,
+        summary: `${user.displayName} created the admin lock`,
       });
       clearAuthAttempts(req);
       setSessionCookie(req, res, user.id);
@@ -333,13 +337,15 @@ export function createApp(
       res.status(400).json({ error: 'Account migration is not available.' });
       return;
     }
-    const currentPassword = String(req.body?.currentPassword ?? '');
+    const currentPassword = String(
+      req.body?.currentPassword ?? req.body?.password ?? ''
+    );
     if (
       currentPassword.length > MAX_PASSWORD_LEN ||
       !verifyAppPassword(db, currentPassword)
     ) {
       recordAuthAttempt(req);
-      res.status(401).json({ error: 'Current house password is incorrect.' });
+      res.status(401).json({ error: 'Incorrect password.' });
       return;
     }
     const nextPassword = req.body?.newPassword
@@ -354,10 +360,10 @@ export function createApp(
     const selfRow = db
       .prepare('SELECT name FROM roommates WHERE is_self = 1 LIMIT 1')
       .get() as { name: string } | undefined;
-    const username = String(req.body?.username ?? '');
     const displayName = String(
-      req.body?.displayName ?? selfRow?.name ?? 'Admin'
+      req.body?.name ?? req.body?.displayName ?? selfRow?.name ?? 'Admin'
     );
+    const username = req.body?.username ? String(req.body.username) : '';
     try {
       const user = createAdminAndLinkSelf(db, {
         username,
@@ -370,7 +376,7 @@ export function createApp(
         action: 'user_joined',
         entityType: 'user',
         entityId: user.id,
-        summary: `${user.displayName} upgraded house to individual accounts`,
+        summary: `${user.displayName} set up admin account`,
       });
       clearAuthAttempts(req);
       setSessionCookie(req, res, user.id);
@@ -383,17 +389,33 @@ export function createApp(
   app.post('/api/auth/login', (req, res) => {
     if (isAuthRateLimited(req, res)) return;
     if (hasUsers(db)) {
-      const username = String(req.body?.username ?? '');
+      const identifier = String(
+        req.body?.name ?? req.body?.username ?? ''
+      ).trim();
       const password = String(req.body?.password ?? '');
-      const userRecord = username ? getUserByUsername(db, username) : null;
+      if (!identifier || !password) {
+        res.status(400).json({ error: 'Name and password are required.' });
+        return;
+      }
+      const userRecord = findUserForLogin(db, identifier);
       if (
         !userRecord ||
         password.length > MAX_PASSWORD_LEN ||
+        !userRecord.passwordHash ||
         !verifyPasswordHash(password, userRecord.passwordHash)
       ) {
         recordAuthAttempt(req);
-        res.status(401).json({ error: 'Invalid username or password.' });
+        res.status(401).json({ error: 'Incorrect name or password.' });
         return;
+      }
+      if (userRecord.roommateId) {
+        const rmRow = db
+          .prepare('SELECT archived FROM roommates WHERE id = ?')
+          .get(userRecord.roommateId) as { archived: number } | undefined;
+        if (rmRow?.archived) {
+          res.status(403).json({ error: 'This roommate profile is archived.' });
+          return;
+        }
       }
       clearAuthAttempts(req);
       setSessionCookie(req, res, userRecord.id);
@@ -440,6 +462,7 @@ export function createApp(
       householdName: state.settings.householdName,
       roommateId: invite.roommateId,
       roommateName: invite.roommateName,
+      mode: invite.mode ?? 'join',
       role: invite.role,
       expiresAt: invite.expiresAt,
     });
@@ -448,8 +471,10 @@ export function createApp(
   app.post('/api/auth/accept-invite', (req, res) => {
     if (isAuthRateLimited(req, res)) return;
     const token = String(req.body?.token ?? '');
-    const username = String(req.body?.username ?? '');
-    const displayName = String(req.body?.displayName ?? '');
+    const username = req.body?.username ? String(req.body.username) : '';
+    const displayName = String(
+      req.body?.name ?? req.body?.displayName ?? req.body?.username ?? ''
+    );
     const password = String(req.body?.password ?? '');
     if (password.length < 4 || password.length > MAX_PASSWORD_LEN) {
       res.status(400).json({
@@ -470,7 +495,7 @@ export function createApp(
         action: 'user_joined',
         entityType: 'user',
         entityId: user.id,
-        summary: `${user.displayName} (@${user.username}) joined the house`,
+        summary: `${user.displayName} joined the house`,
       });
       clearAuthAttempts(req);
       setSessionCookie(req, res, user.id);
@@ -554,31 +579,44 @@ export function createApp(
         ? req.body.upiId.trim().slice(0, 100)
         : undefined;
 
-    withTransaction(db, () => {
-      if (displayName && authUser.id !== 'legacy_admin') {
-        db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(
-          displayName,
-          authUser.id
-        );
-      }
-      if (authUser.roommateId) {
-        if (displayName && upiId !== undefined) {
-          db.prepare(
-            'UPDATE roommates SET name = ?, upi_id = ? WHERE id = ?'
-          ).run(displayName, upiId, authUser.roommateId);
-        } else if (displayName) {
-          db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(
+    try {
+      withTransaction(db, () => {
+        if (displayName && authUser.id !== 'legacy_admin') {
+          const dupName = db
+            .prepare(
+              'SELECT id FROM users WHERE LOWER(TRIM(display_name)) = ? AND id != ?'
+            )
+            .get(displayName.toLowerCase(), authUser.id);
+          if (dupName) {
+            throw new Error('Another roommate account already uses that name.');
+          }
+          db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(
             displayName,
-            authUser.roommateId
-          );
-        } else if (upiId !== undefined) {
-          db.prepare('UPDATE roommates SET upi_id = ? WHERE id = ?').run(
-            upiId,
-            authUser.roommateId
+            authUser.id
           );
         }
-      }
-    });
+        if (authUser.roommateId) {
+          if (displayName && upiId !== undefined) {
+            db.prepare(
+              'UPDATE roommates SET name = ?, upi_id = ? WHERE id = ?'
+            ).run(displayName, upiId, authUser.roommateId);
+          } else if (displayName) {
+            db.prepare('UPDATE roommates SET name = ? WHERE id = ?').run(
+              displayName,
+              authUser.roommateId
+            );
+          } else if (upiId !== undefined) {
+            db.prepare('UPDATE roommates SET upi_id = ? WHERE id = ?').run(
+              upiId,
+              authUser.roommateId
+            );
+          }
+        }
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
     broadcastUpdate();
     const updatedUser =
       authUser.id === 'legacy_admin'
@@ -656,11 +694,13 @@ export function createApp(
       const roommateId = req.body?.roommateId
         ? String(req.body.roommateId).trim()
         : null;
+      const mode = req.body?.mode === 'reset' ? 'reset' : 'join';
       const ttlDays = Math.min(30, Math.max(1, Number(req.body?.ttlDays ?? 7)));
       const invite = createInvite(db, {
         roommateId,
         createdByUserId: admin.id,
         ttlDays,
+        mode,
       });
       res.status(201).json(invite);
     } catch (err) {
@@ -676,11 +716,23 @@ export function createApp(
   });
 
   app.post('/api/roommates', (req, res) => {
-    const authUser = getAuthUser(req);
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const name = String(req.body?.name ?? '').trim();
     if (!name || name.length > MAX_NAME_LEN) {
       res.status(400).json({
         error: `Roommate name must be between 1 and ${MAX_NAME_LEN} characters.`,
+      });
+      return;
+    }
+    const password =
+      typeof req.body?.password === 'string' ? req.body.password : '';
+    if (
+      password &&
+      (password.length < 4 || password.length > MAX_PASSWORD_LEN)
+    ) {
+      res.status(400).json({
+        error: `Password must be between 4 and ${MAX_PASSWORD_LEN} characters.`,
       });
       return;
     }
@@ -698,23 +750,34 @@ export function createApp(
         ? req.body.upiId.trim().slice(0, 100)
         : '';
     const createdAt = new Date().toISOString();
-    db.prepare(
-      'INSERT INTO roommates (id, name, is_self, color, upi_id, archived, created_at) VALUES (?, ?, 0, ?, ?, 0, ?)'
-    ).run(id, name, color, upiId, createdAt);
-    logActivity(db, {
-      actorUserId: authUser?.id ?? null,
-      actorName: authUser?.displayName ?? 'System',
-      action: 'roommate_added',
-      entityType: 'roommate',
-      entityId: id,
-      summary: `Added roommate ${name}`,
-    });
-    broadcastUpdate();
-    res.status(201).json(getLedgerState(db));
+
+    try {
+      withTransaction(db, () => {
+        db.prepare(
+          'INSERT INTO roommates (id, name, is_self, color, upi_id, archived, created_at) VALUES (?, ?, 0, ?, ?, 0, ?)'
+        ).run(id, name, color, upiId, createdAt);
+        if (password) {
+          upsertUserForRoommate(db, { roommateId: id, name, password });
+        }
+        logActivity(db, {
+          actorUserId: admin.id,
+          actorName: admin.displayName,
+          action: 'roommate_added',
+          entityType: 'roommate',
+          entityId: id,
+          summary: `Added roommate ${name}`,
+        });
+      });
+      broadcastUpdate();
+      res.status(201).json(getLedgerState(db));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.patch('/api/roommates/:id', (req, res) => {
-    const authUser = getAuthUser(req);
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const { id } = req.params;
     const existing = db
       .prepare('SELECT id, name, is_self, color, upi_id, archived FROM roommates WHERE id = ?')
@@ -752,6 +815,17 @@ export function createApp(
       req.body?.upiId !== undefined
         ? String(req.body.upiId).trim().slice(0, 100)
         : existing.upi_id;
+    const newPassword =
+      typeof req.body?.password === 'string' ? req.body.password : '';
+    if (
+      newPassword &&
+      (newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LEN)
+    ) {
+      res.status(400).json({
+        error: `Password must be between 4 and ${MAX_PASSWORD_LEN} characters.`,
+      });
+      return;
+    }
 
     let archived = existing.archived;
     if (typeof req.body?.archived === 'boolean') {
@@ -775,14 +849,36 @@ export function createApp(
       archived = req.body.archived ? 1 : 0;
     }
 
-    db.prepare(
-      'UPDATE roommates SET name = ?, color = ?, upi_id = ?, archived = ? WHERE id = ?'
-    ).run(name, color, upiId, archived, id);
+    try {
+      withTransaction(db, () => {
+        db.prepare(
+          'UPDATE roommates SET name = ?, color = ?, upi_id = ?, archived = ? WHERE id = ?'
+        ).run(name, color, upiId, archived, id);
+
+        upsertUserForRoommate(db, {
+          roommateId: id,
+          name,
+          password: newPassword || undefined,
+        });
+
+        if (archived === 1) {
+          const linked = db
+            .prepare('SELECT id FROM users WHERE roommate_id = ?')
+            .get(id) as { id: string } | undefined;
+          if (linked) {
+            deleteUserSessionsForUser(db, linked.id);
+          }
+        }
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
 
     if (typeof req.body?.archived === 'boolean' && archived !== existing.archived) {
       logActivity(db, {
-        actorUserId: authUser?.id ?? null,
-        actorName: authUser?.displayName ?? 'System',
+        actorUserId: admin.id,
+        actorName: admin.displayName,
         action: archived ? 'roommate_archived' : 'roommate_unarchived',
         entityType: 'roommate',
         entityId: id,
@@ -1406,6 +1502,8 @@ export function createApp(
   });
 
   app.post('/api/budgets', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     const category = String(req.body?.category ?? '').trim();
     const limitCents = Math.round(Number(req.body?.limitCents ?? 0));
     if (
@@ -1436,6 +1534,8 @@ export function createApp(
   });
 
   app.delete('/api/budgets/:id', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
     db.prepare('DELETE FROM budgets WHERE id = ?').run(req.params.id);
     broadcastUpdate();
     res.json(getLedgerState(db));
@@ -1658,6 +1758,40 @@ export function createApp(
 
         if (incoming.settings) {
           updateSettingsInDb(db, incoming.settings);
+        }
+
+        // Keep user->roommate links valid after roommate table replacement
+        const selfImported =
+          normalizedRoommates.find((r) => r.isSelf)?.id ??
+          normalizedRoommates[0]?.id ??
+          null;
+        const existingUsers = db
+          .prepare('SELECT id, role, roommate_id FROM users')
+          .all() as Array<{ id: string; role: string; roommate_id: string | null }>;
+        for (const u of existingUsers) {
+          if (u.roommate_id && !importedRoommateIds.has(u.roommate_id)) {
+            if (u.role === 'admin' && selfImported) {
+              const taken = db
+                .prepare('SELECT id FROM users WHERE roommate_id = ? AND id != ?')
+                .get(selfImported, u.id);
+              db.prepare('UPDATE users SET roommate_id = ? WHERE id = ?').run(
+                taken ? null : selfImported,
+                u.id
+              );
+            } else {
+              db.prepare('UPDATE users SET roommate_id = NULL WHERE id = ?').run(
+                u.id
+              );
+            }
+          }
+        }
+        const pendingInvites = db
+          .prepare('SELECT id, roommate_id FROM invites WHERE used_at IS NULL AND roommate_id IS NOT NULL')
+          .all() as Array<{ id: string; roommate_id: string }>;
+        for (const inv of pendingInvites) {
+          if (!importedRoommateIds.has(inv.roommate_id)) {
+            db.prepare('DELETE FROM invites WHERE id = ?').run(inv.id);
+          }
         }
       });
 

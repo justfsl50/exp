@@ -70,7 +70,14 @@ export function ShareModal({
   async function handleCreateInvite() {
     setError('');
     try {
-      const created = await api.createInvite(inviteTargetId || null);
+      const isReset = inviteTargetId.startsWith('reset:');
+      const targetId = isReset
+        ? inviteTargetId.slice('reset:'.length)
+        : inviteTargetId || null;
+      const created = await api.createInvite(
+        targetId,
+        isReset ? 'reset' : 'join'
+      );
       setInvites((prev) => [created, ...prev]);
       await copyText(`inv-${created.id}`, buildInviteUrl(created.token));
     } catch (err) {
@@ -90,6 +97,9 @@ export function ShareModal({
 
   const unlinkedRoommates = state.roommates.filter(
     (r) => !r.archived && !r.linkedUsername
+  );
+  const linkedRoommates = state.roommates.filter(
+    (r) => !r.archived && Boolean(r.linkedUsername)
   );
 
   return (
@@ -205,6 +215,11 @@ export function ShareModal({
                     Claim profile: {r.name}
                   </option>
                 ))}
+                {linkedRoommates.map((r) => (
+                  <option key={`reset:${r.id}`} value={`reset:${r.id}`}>
+                    Reset password: {r.name}
+                  </option>
+                ))}
               </select>
               <button
                 className="btn btn-sm btn-primary"
@@ -235,9 +250,11 @@ export function ShareModal({
                       }}
                     >
                       <span>
-                        {inv.roommateName
-                          ? `For ${inv.roommateName}`
-                          : 'New roommate'}{' '}
+                        {inv.mode === 'reset'
+                          ? `Reset ${inv.roommateName ?? 'account'}`
+                          : inv.roommateName
+                            ? `For ${inv.roommateName}`
+                            : 'New roommate'}{' '}
                         • expires {inv.expiresAt.slice(0, 10)}
                       </span>
                       <div style={{ display: 'flex', gap: 4 }}>
@@ -280,7 +297,7 @@ export function ShareModal({
         >
           <Lock size={14} />
           <span>
-            Each roommate signs in with their own account via an invite link.
+            Admin can set a roommate&apos;s password in Roommates or share an invite/reset link here.
           </span>
         </div>
 
