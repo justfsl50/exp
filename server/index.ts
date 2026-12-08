@@ -44,6 +44,7 @@ import {
   transactionsToCsv,
 } from '../shared/finance.ts';
 import {
+  clearAllReceipts,
   deleteReceiptFile,
   ensureDailyBackup,
   listDatabaseBackups,
@@ -821,19 +822,25 @@ export function createApp(
         'SELECT id FROM transactions WHERE paid_by_id = ? OR settlement_to_id = ? LIMIT 1'
       )
       .get(id, id);
+    const usedInRec = db
+      .prepare('SELECT id FROM recurring_bills WHERE paid_by_id = ? LIMIT 1')
+      .get(id);
     const allTxs = db
       .prepare('SELECT splits_json FROM transactions')
       .all() as Array<{ splits_json: string }>;
-    const inSplits = allTxs.some((t) =>
+    const allRecs = db
+      .prepare('SELECT splits_json FROM recurring_bills')
+      .all() as Array<{ splits_json: string }>;
+    const inSplits = [...allTxs, ...allRecs].some((t) =>
       JSON.parse(t.splits_json || '[]').some(
         (s: { roommateId: string }) => s.roommateId === id
       )
     );
 
-    if (usedInTx || inSplits) {
+    if (usedInTx || usedInRec || inSplits) {
       res.status(400).json({
         error:
-          'This roommate is part of existing expenses. Archive them instead once settled.',
+          'This roommate is part of existing expenses or recurring bills. Archive them instead once settled.',
       });
       return;
     }
@@ -1482,6 +1489,7 @@ export function createApp(
     const admin = requireAdmin(req, res);
     if (!admin) return;
     const mode = req.body?.mode === 'demo' ? 'demo' : 'empty';
+    clearAllReceipts(dataDir);
     if (mode === 'demo') {
       seedDemoData(db);
     } else {

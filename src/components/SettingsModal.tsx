@@ -53,6 +53,8 @@ export function SettingsModal({
   const [newPw, setNewPw] = useState('');
   const [backups, setBackups] = useState<BackupFileInfo[]>([]);
   const [backingUp, setBackingUp] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -149,11 +151,18 @@ export function SettingsModal({
             className="btn btn-sm"
             style={{ alignSelf: 'flex-start', marginTop: 4 }}
             onClick={async () => {
-              if (displayName.trim()) {
+              setError('');
+              if (!displayName.trim()) {
+                setError('Display name is required.');
+                return;
+              }
+              try {
                 await onUpdateProfile({
                   displayName: displayName.trim(),
                   upiId: upiId.trim(),
                 });
+              } catch (err) {
+                setError((err as Error).message);
               }
             }}
           >
@@ -326,21 +335,50 @@ export function SettingsModal({
               />
               <button
                 className="btn btn-sm"
+                disabled={resetting}
                 onClick={async () => {
-                  await onReset('demo');
-                  onClose();
+                  setError('');
+                  setResetting(true);
+                  try {
+                    await onReset('demo');
+                    onClose();
+                  } catch (err) {
+                    setError((err as Error).message);
+                  } finally {
+                    setResetting(false);
+                  }
                 }}
               >
                 <RotateCcw size={14} /> Demo
               </button>
               <button
                 className="btn btn-sm btn-danger"
+                disabled={resetting}
+                title="Clear all expenses, budgets, recurring bills, activity & unlinked roommates"
                 onClick={async () => {
-                  await onReset('empty');
-                  onClose();
+                  if (!confirmClear) {
+                    setConfirmClear(true);
+                    return;
+                  }
+                  setError('');
+                  setResetting(true);
+                  try {
+                    await onReset('empty');
+                    onClose();
+                  } catch (err) {
+                    setError((err as Error).message);
+                    setConfirmClear(false);
+                  } finally {
+                    setResetting(false);
+                  }
                 }}
               >
-                <Trash2 size={14} /> Clear
+                <Trash2 size={14} />{' '}
+                {resetting
+                  ? 'Clearing...'
+                  : confirmClear
+                    ? 'Confirm Clear?'
+                    : 'Clear'}
               </button>
             </>
           )}

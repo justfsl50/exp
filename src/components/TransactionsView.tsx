@@ -416,7 +416,7 @@ export function TransactionsView({
                     onChange={(e) => setNewPaidById(e.target.value)}
                     aria-label="Purchased by"
                   >
-                    {state.roommates.map((r) => (
+                    {activeRoommates.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name}
                       </option>
@@ -424,7 +424,7 @@ export function TransactionsView({
                   </select>
                 </td>
                 {state.roommates.map((r) => {
-                  const checked = newParticipants.includes(r.id);
+                  const checked = !r.archived && newParticipants.includes(r.id);
                   const preview = previewSplits.find(
                     (s) => s.roommateId === r.id
                   );
@@ -436,34 +436,40 @@ export function TransactionsView({
                         borderLeft: '1px solid var(--border-hairline)',
                       }}
                     >
-                      <label
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                          cursor: 'pointer',
-                          fontSize: 12,
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setNewParticipants((prev) =>
-                              prev.includes(r.id)
-                                ? prev.length > 1
-                                  ? prev.filter((x) => x !== r.id)
-                                  : prev
-                                : [...prev, r.id]
-                            )
-                          }
-                        />
-                        <span className="tabular muted">
-                          {checked && preview
-                            ? formatMoney(preview.amountCents, currency)
-                            : '—'}
+                      {r.archived ? (
+                        <span className="muted" style={{ fontSize: 11 }}>
+                          Archived
                         </span>
-                      </label>
+                      ) : (
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: 'pointer',
+                            fontSize: 12,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setNewParticipants((prev) =>
+                                prev.includes(r.id)
+                                  ? prev.length > 1
+                                    ? prev.filter((x) => x !== r.id)
+                                    : prev
+                                  : [...prev, r.id]
+                              )
+                            }
+                          />
+                          <span className="tabular muted">
+                            {checked && preview
+                              ? formatMoney(preview.amountCents, currency)
+                              : '—'}
+                          </span>
+                        </label>
+                      )}
                     </td>
                   );
                 })}

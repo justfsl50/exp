@@ -1029,7 +1029,7 @@ export function TransactionModal({
                       value={paidById}
                       onChange={(e) => setPaidById(e.target.value)}
                     >
-                      {roommates.map((r) => (
+                      {selectableRoommates.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name}
                         </option>
@@ -1043,7 +1043,7 @@ export function TransactionModal({
                       value={settlementToId}
                       onChange={(e) => setSettlementToId(e.target.value)}
                     >
-                      {roommates.map((r) => (
+                      {selectableRoommates.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name}
                         </option>
@@ -1061,7 +1061,7 @@ export function TransactionModal({
                         value={paidById}
                         onChange={(e) => setPaidById(e.target.value)}
                       >
-                        {roommates.map((r) => (
+                        {selectableRoommates.map((r) => (
                           <option key={r.id} value={r.id}>
                             {r.name}
                           </option>

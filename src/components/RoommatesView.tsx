@@ -217,6 +217,9 @@ export function RoommatesView({
                           {rm.id === activeMemberId && (
                             <span className="pill pill-positive">You</span>
                           )}
+                          {rm.isSelf && (
+                            <span className="pill">Admin</span>
+                          )}
                           {rm.linkedUsername && (
                             <span className="pill">@{rm.linkedUsername}</span>
                           )}

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { formatMoney } from '../../shared/finance.ts';
+import { formatMoney, todayIsoDate } from '../../shared/finance.ts';
 import type { LedgerState } from '../../shared/types.ts';
 
 interface AnalyticsViewProps {
@@ -40,7 +40,9 @@ export function AnalyticsView({ state }: AnalyticsViewProps) {
     ...last6Months.map((m) => m.expenseCents)
   );
 
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const today = todayIsoDate();
+  const currentMonth = today.slice(0, 7);
+  const activeRoommates = state.roommates.filter((r) => !r.archived);
   const categoryBreakdown = useMemo(() => {
     const map = new Map<string, number>();
     for (const tx of state.transactions) {
@@ -55,12 +57,12 @@ export function AnalyticsView({ state }: AnalyticsViewProps) {
     return { items, total };
   }, [state.transactions, currentMonth]);
 
-  const dayOfMonth = new Date().getDate();
+  const dayOfMonth = Number(today.slice(8, 10));
   const avgDaily = Math.round(
     categoryBreakdown.total / Math.max(1, dayOfMonth)
   );
   const perPersonAvg = Math.round(
-    categoryBreakdown.total / Math.max(1, state.roommates.length)
+    categoryBreakdown.total / Math.max(1, activeRoommates.length)
   );
 
   return (
@@ -87,7 +89,7 @@ export function AnalyticsView({ state }: AnalyticsViewProps) {
           <span className="stat-value tabular">
             {formatMoney(perPersonAvg, currency)}
           </span>
-          <span className="stat-meta">{state.roommates.length} roommates</span>
+          <span className="stat-meta">{activeRoommates.length} roommates</span>
         </div>
       </div>
 

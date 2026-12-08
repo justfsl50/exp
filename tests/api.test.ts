@@ -350,6 +350,50 @@ test('Password auth, date validation, edit attribution, budgets, and CSV work en
     assert.equal(res.status, 200);
     const backupList = await res.json();
     assert.ok(backupList.length >= 1);
+
+    // 14. Settings currency preserved on Clear, member blocked from reset, linked users preserved on Demo & Clear
+    res = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ currency: '₹', theme: 'dark' }),
+    });
+    assert.equal(res.status, 200);
+
+    res = await fetch(`${srv.baseUrl}/api/data/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alexCookie },
+      body: JSON.stringify({ mode: 'empty' }),
+    });
+    assert.equal(res.status, 403);
+
+    res = await fetch(`${srv.baseUrl}/api/data/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ mode: 'demo' }),
+    });
+    assert.equal(res.status, 200);
+    state = await res.json();
+    assert.ok(state.roommates.some((r: { id: string }) => r.id === alexId));
+    assert.ok(state.transactions.length > 0);
+
+    res = await fetch(`${srv.baseUrl}/api/data/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ mode: 'empty' }),
+    });
+    assert.equal(res.status, 200);
+    state = await res.json();
+    assert.equal(state.transactions.length, 0);
+    assert.equal(state.budgets.length, 0);
+    assert.equal(state.recurringBills.length, 0);
+    assert.equal(state.settings.currency, '₹');
+    assert.equal(state.settings.theme, 'dark');
+    assert.ok(state.roommates.some((r: { id: string }) => r.id === youId));
+    assert.ok(state.roommates.some((r: { id: string }) => r.id === alexId));
+    assert.equal(
+      fs.existsSync(path.join(srv.dataDir, 'uploads', receiptPath)),
+      false
+    );
   } finally {
     await srv.close();
   }

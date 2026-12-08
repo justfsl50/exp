@@ -286,8 +286,12 @@ export function clearAllData(db: DatabaseSync): void {
       ).run('rm_you', 'You', 1, AVATAR_COLORS[0], now);
     }
 
-    setSetting(db, 'currency', '$');
-    setSetting(db, 'theme', 'light');
+    if (!getSetting(db, 'currency')) {
+      setSetting(db, 'currency', '$');
+    }
+    if (!getSetting(db, 'theme')) {
+      setSetting(db, 'theme', 'light');
+    }
     if (!getSetting(db, 'householdName')) {
       setSetting(db, 'householdName', 'exp');
     }
@@ -300,39 +304,86 @@ export function clearAllData(db: DatabaseSync): void {
 
 export function seedDemoData(db: DatabaseSync): void {
   withTransaction(db, () => {
-    const adminUser = db
-      .prepare('SELECT display_name, roommate_id FROM users WHERE roommate_id = ?')
-      .get('rm_you') as { display_name: string; roommate_id: string } | undefined;
+    const linkedUsers = db
+      .prepare(
+        'SELECT roommate_id FROM users WHERE roommate_id IS NOT NULL'
+      )
+      .all() as Array<{ roommate_id: string }>;
+    const keepIds = new Set(linkedUsers.map((u) => u.roommate_id));
+    const existingRm = db
+      .prepare('SELECT id, name, is_self, color, created_at FROM roommates')
+      .all() as Array<{
+      id: string;
+      name: string;
+      is_self: number;
+      color: string;
+      created_at: string;
+    }>;
 
     db.exec(`
       DELETE FROM transactions;
       DELETE FROM budgets;
-      DELETE FROM roommates;
       DELETE FROM recurring_bills;
       DELETE FROM activity_log;
     `);
 
-  const now = new Date().toISOString();
-  const roommates: Roommate[] = [
-    {
-      id: 'rm_you',
-      name: adminUser?.display_name || 'You',
-      isSelf: true,
-      color: '#111827',
-      createdAt: now,
-    },
-    { id: 'rm_alex', name: 'Alex', isSelf: false, color: '#2563eb', createdAt: now },
-    { id: 'rm_sam', name: 'Sam', isSelf: false, color: '#059669', createdAt: now },
-  ];
+    const now = new Date().toISOString();
+    for (const r of existingRm) {
+      if (!keepIds.has(r.id)) {
+        db.prepare('DELETE FROM roommates WHERE id = ?').run(r.id);
+      } else {
+        db.prepare('UPDATE roommates SET archived = 0 WHERE id = ?').run(r.id);
+      }
+    }
 
-  const insertRoommate = db.prepare(
-    'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, ?, ?, ?)'
-  );
-  for (const r of roommates) {
-    insertRoommate.run(r.id, r.name, r.isSelf ? 1 : 0, r.color, r.createdAt);
-  }
+    const activeRoommates: Roommate[] = existingRm
+      .filter((r) => keepIds.has(r.id))
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        isSelf: Boolean(r.is_self),
+        color: r.color,
+        createdAt: r.created_at,
+      }));
 
-  const allIds = roommates.map((r) => r.id);
+    if (activeRoommates.length === 0) {
+      const you: Roommate = {
+        id: 'rm_you',
+        name: 'You',
+        isSelf: true,
+        color: '#111827',
+        createdAt: now,
+      };
+      db.prepare(
+        'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, 1, ?, ?)'
+      ).run(you.id, you.name, you.color, you.createdAt);
+      activeRoommates.push(you);
+    }
+
+    for (const extra of [
+      { id: 'rm_alex', name: 'Alex', color: '#2563eb' },
+      { id: 'rm_sam', name: 'Sam', color: '#059669' },
+    ]) {
+      if (activeRoommates.length >= 3) break;
+      if (!activeRoommates.some((r) => r.id === extra.id)) {
+        db.prepare(
+          'INSERT INTO roommates (id, name, is_self, color, created_at) VALUES (?, ?, 0, ?, ?)'
+        ).run(extra.id, extra.name, extra.color, now);
+        activeRoommates.push({
+          id: extra.id,
+          name: extra.name,
+          isSelf: false,
+          color: extra.color,
+          createdAt: now,
+        });
+      }
+    }
+
+    const selfId =
+      activeRoommates.find((r) => r.isSelf)?.id ?? activeRoommates[0].id;
+    const secondId = activeRoommates[1]?.id ?? selfId;
+    const thirdId = activeRoommates[2]?.id ?? secondId;
+    const allIds = activeRoommates.map((r) => r.id);
 
   const sampleTxs: Transaction[] = [
     {
@@ -344,7 +395,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Rent & Utilities',
       date: isoDateDaysAgo(5),
       notes: 'Monthly rent',
-      paidById: 'rm_you',
+      paidById: selfId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -363,7 +414,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Groceries',
       date: isoDateDaysAgo(3),
       notes: '',
-      paidById: 'rm_alex',
+      paidById: secondId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -382,7 +433,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Internet & Bills',
       date: isoDateDaysAgo(2),
       notes: '',
-      paidById: 'rm_sam',
+      paidById: thirdId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -395,14 +446,14 @@ export function seedDemoData(db: DatabaseSync): void {
     {
       id: createId('tx'),
       type: 'settlement',
-      title: 'Alex settled part of rent',
+      title: `${activeRoommates[1]?.name ?? 'Alex'} settled part of rent`,
       quantity: 1,
       amountCents: 50000,
       category: 'Settlement',
       date: isoDateDaysAgo(1),
       notes: '',
-      paidById: 'rm_alex',
-      settlementToId: 'rm_you',
+      paidById: secondId,
+      settlementToId: selfId,
       splitMode: null,
       splits: [],
       createdAt: now,
@@ -416,7 +467,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Household Supplies',
       date: isoDateDaysAgo(1),
       notes: '',
-      paidById: 'rm_you',
+      paidById: selfId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -435,7 +486,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Rent & Utilities',
       date: isoDateMonthsAgo(1, 3),
       notes: '',
-      paidById: 'rm_you',
+      paidById: selfId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -454,7 +505,7 @@ export function seedDemoData(db: DatabaseSync): void {
       category: 'Groceries',
       date: isoDateMonthsAgo(1, 14),
       notes: '',
-      paidById: 'rm_alex',
+      paidById: secondId,
       settlementToId: null,
       splitMode: 'equal',
       splits: calculateSplits(
@@ -505,8 +556,12 @@ export function seedDemoData(db: DatabaseSync): void {
     insertBudget.run(b.id, b.category, b.limitCents);
   }
 
-  setSetting(db, 'currency', '$');
-  setSetting(db, 'theme', 'light');
+  if (!getSetting(db, 'currency')) {
+    setSetting(db, 'currency', '$');
+  }
+  if (!getSetting(db, 'theme')) {
+    setSetting(db, 'theme', 'light');
+  }
   if (!getSetting(db, 'householdName')) {
     setSetting(db, 'householdName', 'exp');
   }

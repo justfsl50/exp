@@ -97,6 +97,20 @@ export function deleteReceiptFile(dataDir: string, filename: string | null | und
   }
 }
 
+export function clearAllReceipts(dataDir: string): void {
+  const uploadsDir = path.join(dataDir, 'uploads');
+  if (!fs.existsSync(uploadsDir)) return;
+  for (const entry of fs.readdirSync(uploadsDir)) {
+    if (SAFE_RECEIPT_NAME_RE.test(entry)) {
+      try {
+        fs.unlinkSync(path.join(uploadsDir, entry));
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
+  }
+}
+
 export async function runDatabaseBackup(
   db: DatabaseSync,
   dataDir: string,
